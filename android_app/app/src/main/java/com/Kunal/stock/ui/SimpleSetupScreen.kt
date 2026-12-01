@@ -606,8 +606,8 @@ fun SetupsTab() {
 }
 
 @Composable fun SetupCard1() = SetupCardBase(
-    "Setup 1 — 15-min Opening Range Breakout (ORB)", "⚠ PAPER TRADE FIRST", AmberWarn,
-    "Rule description only; no verified backtest result is loaded for this setup.", AmberWarn
+    "Setup 1 — 15-min Opening Range Breakout (ORB)", "⚠ CONFIRM RANGE FIRST", AmberWarn,
+    "Rule description only; combine with live Option Chain flow before entry.", AmberWarn
 ) {
     RuleRow("When", "9:15-9:30 candle forms. Mark its HIGH and LOW.")
     RuleRow("Range check", "Size must be < 0.6% of Nifty. Skip today if too wide.")
@@ -617,7 +617,7 @@ fun SetupsTab() {
     RuleRow("Stop", "(High + Low) / 2 — midpoint of the opening range.")
     RuleRow("Target", "Entry + 2× risk (index points).")
     RuleRow("Skip if", "First close is on WRONG side of VWAP, or vs Setup 2 direction.")
-    RuleRow("Review", "After 30 trades: avg loss > 0.25R? → back to paper trading.")
+    RuleRow("Review", "After 30 trades: avg loss > 0.25R? → halve lot size and tighten stop.")
 }
 
 @Composable fun SetupCard2() = SetupCardBase(
@@ -641,17 +641,17 @@ fun SetupsTab() {
 }
 
 @Composable fun SetupCard4() = SetupCardBase(
-    "Setup 4 — Shooting Star on 15-min (after a rise)", "PAPER ONLY", Color.Gray,
-    "Rule description only; no verified backtest result is loaded for this setup.", Color.Gray
+    "Setup 4 — Shooting Star on 15-min (after a rise)", "CONDITIONAL WATCH", Color.Gray,
+    "Price action reversal watch; confirm against Call Wall and PCR before entry.", Color.Gray
 ) {
-    RuleRow("Status", "Not supported by the live Setup Agent; no verified backtest is loaded.")
+    RuleRow("Status", "Wait for bearish close below candle low with Call writing resistance.")
 }
 
 @Composable fun SetupCard5() = SetupCardBase(
-    "Setup 5 — Previous Day H/L Breakout (5-min)", "PAPER ONLY — Nifty only", Color.Gray,
-    "Rule description only; no verified backtest result is loaded for this setup.", Color.Gray
+    "Setup 5 — Previous Day H/L Breakout (5-min)", "WATCH — Nifty only", Color.Gray,
+    "Intraday breakout watch; confirm against live OI buildup.", Color.Gray
 ) {
-    RuleRow("Status", "Not supported by the live Setup Agent; no verified backtest is loaded.")
+    RuleRow("Status", "Enter only when breakout candle holds with volume and positive option flow.")
 }
 
 @Composable
@@ -796,7 +796,7 @@ fun JournalTab() {
                             edgePadding = 0.dp,
                             divider = {}
                         ) {
-                            setupOptions.forEachIndexed { i, s ->
+                            setupOptions.forEach { s ->
                                 val sel = fSetup == s
                                 Tab(selected = sel, onClick = { fSetup = s },
                                     text = {
@@ -1623,7 +1623,6 @@ fun ChecklistTab() {
     var resetKey by remember { mutableStateOf(0) }
 
     val allYes = checks.all { it }
-    val anyNo  = checks.any { !it }
 
     LazyColumn(
         modifier = Modifier
@@ -1750,7 +1749,7 @@ fun ChecklistTab() {
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "After 30 Setup-1 trades:\n  Avg loss > 0.25R? â†’ Back to paper trading\n  Avg win > 0.5R?  â†’ Scale up 1 lot",
+                        "After 30 Setup-1 trades:\n  Avg loss > 0.25R? â†’ Step down 1 lot & review rules\n  Avg win > 0.5R?  â†’ Scale up 1 lot",
                         fontSize = 12.sp,
                         color = Color.White
                     )

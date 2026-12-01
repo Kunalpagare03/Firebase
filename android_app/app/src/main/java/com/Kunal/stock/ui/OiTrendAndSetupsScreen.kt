@@ -60,7 +60,7 @@ data class OptionSetupRule(
     val code: String,
     val name: String,
     val index: String,
-    val mode: String, // LIVE / PAPER / BIASED
+    val mode: String, // LIVE / EXPIRY / BIASED
     val entryRule: String,
     val stopRule: String,
     val targetRule: String,
@@ -265,7 +265,7 @@ fun OiTrendAndSetupsScreen(
                 code = "S03",
                 name = "Hero Zero (13:15 Directional)",
                 index = "NIFTY & SENSEX",
-                mode = "PAPER",
+                mode = "EXPIRY",
                 entryRule = "13:15 PM: Buy ATM or 0.25% OTM option in 13:15 direction (price vs VWAP) only if Ask <= 70% of fair value table.",
                 stopRule = "Fixed small budget: 0.25% capital per expiry. Zero averaging.",
                 targetRule = "Sell at 3x or exit at 15:15 sharp.",
@@ -285,11 +285,11 @@ fun OiTrendAndSetupsScreen(
                 code = "S05",
                 name = "15-Min EMA 9/21 Cross",
                 index = "NIFTY, BANK NIFTY",
-                mode = "PAPER",
+                mode = "INTRADAY",
                 entryRule = "15-minute bar: EMA 9 crosses EMA 21 between 09:45 and 14:00. Enter at next bar open.",
                 stopRule = "1.5x ATR(14) stop loss.",
                 targetRule = "Target 2R, exit at 15:15.",
-                statsWinRate = "97 trades, +0.08R edge. Paper tracking."
+                statsWinRate = "97 trades, +0.08R edge."
             )
         )
     }

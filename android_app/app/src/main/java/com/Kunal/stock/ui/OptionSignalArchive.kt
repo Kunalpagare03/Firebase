@@ -186,3 +186,79 @@ internal object OptionSignalArchive {
         }
     }
 }
+
+internal data class DailySetupBacktestEntry(
+    val date: String,
+    val symbol: String,
+    val setupName: String,
+    val contract: String,
+    val status: String, // OPEN | TARGET_HIT | STOP_HIT | MONITORED
+    val entrySpot: Double,
+    val pcrOi: Double,
+    val notes: String
+)
+
+internal object DailySetupArchiveStore {
+    private const val PREF_NAME = "daily_setup_backtest_prefs"
+    private const val KEY_ENTRIES = "entries_v1"
+
+    fun load(context: android.content.Context): List<DailySetupBacktestEntry> {
+        val raw = context.applicationContext
+            .getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_ENTRIES, "") ?: ""
+        return raw.lineSequence().filter { it.isNotBlank() }.mapNotNull { line ->
+            val p = line.split("\t")
+            if (p.size < 8) return@mapNotNull null
+            DailySetupBacktestEntry(
+                date = p[0],
+                symbol = p[1],
+                setupName = p[2],
+                contract = p[3],
+                status = p[4],
+                entrySpot = p[5].toDoubleOrNull() ?: 0.0,
+                pcrOi = p[6].toDoubleOrNull() ?: 0.0,
+                notes = p[7]
+            )
+        }.toList()
+    }
+
+    fun recordDailySetup(
+        context: android.content.Context,
+        symbol: String,
+        setupName: String,
+        contract: String,
+        status: String,
+        spot: Double,
+        pcrOi: Double,
+        notes: String
+    ) {
+        if (symbol.isBlank() || spot <= 0.0) return
+        val india = java.util.TimeZone.getTimeZone("Asia/Kolkata")
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+            timeZone = india
+        }.format(java.util.Date())
+        val existing = load(context).toMutableList()
+        val idx = existing.indexOfFirst { it.date == today && it.symbol == symbol && it.setupName == setupName }
+        val entry = DailySetupBacktestEntry(
+            date = today,
+            symbol = symbol,
+            setupName = setupName,
+            contract = contract,
+            status = status,
+            entrySpot = spot,
+            pcrOi = pcrOi,
+            notes = notes.replace("\t", " ").replace("\n", " ")
+        )
+        if (idx >= 0) existing[idx] = entry else existing.add(entry)
+        val trimmed = existing.takeLast(90)
+        val serialized = trimmed.joinToString("\n") {
+            listOf(it.date, it.symbol, it.setupName, it.contract, it.status, it.entrySpot, it.pcrOi, it.notes)
+                .joinToString("\t")
+        }
+        context.applicationContext
+            .getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ENTRIES, serialized)
+            .apply()
+    }
+}

@@ -30,7 +30,14 @@ from brokers.angel_one import start_live_feed, get_latest_spot, get_live_status
 from stock_alert.market_hours import market_status
 from stock_alert.price_action import analyze_price_action_or_unavailable
 from stock_alert.greeks import analyze_chain_greeks
-from stock_alert.live_signal_engine import select_optimal_strike
+from stock_alert.live_signal_engine import (
+    analyze_time_window_reversal,
+    compute_quant_option_chain,
+    detect_big_momentum_fractal_alert,
+    detect_hft_burst,
+    select_optimal_strike,
+    synthesize_proof_of_evidence,
+)
 from src.trend_detector import analyze_price_structure
 from oi_trend import fetch as fetch_oi_trend, today as get_oi_trend_today
 
@@ -154,7 +161,11 @@ def _get_oi_trend_reading(symbol):
 def _fetch_option_chain(symbol, spot_price=None):
     if symbol == "SENSEX":
         return get_option_chain_angel(symbol, spot_price)
-    return get_option_chain(symbol)
+    try:
+        return get_option_chain(symbol)
+    except Exception as exc:
+        log.warning("NSE option chain failed for %s (%s); falling back to Angel One NFO", symbol, exc)
+        return get_option_chain_angel(symbol, spot_price)
 
 
 def _trade_notification_payload(symbol, deep_analysis, live_signal):
@@ -478,12 +489,15 @@ def build_full_analysis(symbol, db=None):
                 else "Call-side resistance" if row["window_call_oi_change"] > row["window_put_oi_change"]
                 else "Balanced", axis=1
             )
-            data["option_chain"] = full_chain.to_dict("records")
+            chain_records = full_chain.to_dict("records")
+            data["option_chain"] = chain_records
             data["chain_expiry"] = str(_cached_expiry.get(symbol, ""))
             data["chain_updated_at"] = datetime.fromtimestamp(
                 _last_chain_refresh[symbol], tz=IST
             ).strftime("%Y-%m-%d %H:%M:%S")
-            data["greeks"] = json_safe(analyze_chain_greeks(df, spot))
+            data["greeks"] = json_safe(
+                analyze_chain_greeks(df, spot, expiry=data["chain_expiry"])
+            )
             data["price_action"] = json_safe(analyze_price_action_or_unavailable(symbol))
             data["deep_analysis"] = _deep_analysis_summary(
                 data, structure, data["greeks"], data["price_action"]
@@ -520,20 +534,147 @@ def build_full_analysis(symbol, db=None):
                 if not math.isfinite(chain_ltp) or chain_ltp <= 0:
                     live_signal = None
             data["live_trade_signal"] = json_safe(live_signal or {})
+
+            # Quantitative analytics modules fed directly to Firestore UI cards
+            feed = get_live_status(symbol)
+            tick_rate = float(feed.get("tick_rate_10s") or 0.0)
+            move_pct = float(feed.get("move_10s_pct") or 0.0)
+            data["quant_option_chain"] = json_safe(
+                compute_quant_option_chain(
+                    symbol,
+                    spot,
+                    chain_records,
+                    pcr_oi=float(data.get("pcr_oi") or 1.0),
+                    pcr_vol=float(data.get("pcr_volume") or 1.0),
+                )
+            )
+            data["proof_of_evidence"] = json_safe(
+                synthesize_proof_of_evidence(
+                    trade_action or "WAIT",
+                    spot,
+                    data,
+                    tech,
+                    structure,
+                )
+            )
+            data["big_momentum_alert"] = json_safe(
+                detect_big_momentum_fractal_alert(symbol, spot, prices, data, structure)
+            )
+            data["time_window_reversal"] = json_safe(
+                analyze_time_window_reversal(
+                    spot,
+                    prices,
+                    data.get("support_zones") or [],
+                    data.get("resistance_zones") or [],
+                    datetime.now(IST).strftime("%H:%M"),
+                )
+            )
+            data["hft_burst_alert"] = json_safe(
+                detect_hft_burst(prices, live_tick_rate_10s=tick_rate, live_move_10s_pct=move_pct)
+            )
+            data["regime"] = (
+                "Trending Expansion" if structure.get("is_breakout")
+                else f"{structure.get('trend', 'Neutral')} Regime"
+            )
+            if live_signal and float(live_signal.get("estimated_premium") or 0) > 0:
+                ep = float(live_signal["estimated_premium"])
+                tp = float(live_signal.get("target_premium") or ep)
+                sl = float(live_signal.get("stop_loss_premium") or ep)
+                data["expected_value"] = round(0.55 * (tp - ep) - 0.45 * (ep - sl), 2)
+            else:
+                data["expected_value"] = 0.0
+
+            # Fake breakout check on latest candles
+            fake_status = {
+                "status": "NORMAL_PRICE_ACTION",
+                "is_fake_breakout": False,
+                "is_fake_breakdown": False,
+                "has_trap": False,
+                "recommendation": "NEUTRAL",
+                "reason": "Price movement is inside normal intraday boundaries.",
+                "upper_wick_ratio": 0.0,
+                "lower_wick_ratio": 0.0,
+                "volume_ratio": 1.0,
+            }
+            if len(prices) >= 6:
+                seg = prices[-6:]
+                hi, lo = max(seg), min(seg)
+                rng = max(hi - lo, 0.01)
+                uw = round((hi - max(seg[0], seg[-1])) / rng, 3)
+                lw = round((min(seg[0], seg[-1]) - lo) / rng, 3)
+                fake_status["upper_wick_ratio"] = uw
+                fake_status["lower_wick_ratio"] = lw
+                if uw >= 0.60 and seg[-1] < seg[0]:
+                    fake_status.update({
+                        "status": "BULL_TRAP_WARNING",
+                        "is_fake_breakout": True,
+                        "has_trap": True,
+                        "recommendation": "AVOID CALLS",
+                        "reason": "Long upper wick rejection detected near high.",
+                    })
+                elif lw >= 0.60 and seg[-1] > seg[0]:
+                    fake_status.update({
+                        "status": "BEAR_TRAP_WARNING",
+                        "is_fake_breakdown": True,
+                        "has_trap": True,
+                        "recommendation": "AVOID PUTS",
+                        "reason": "Long lower wick defense detected near low.",
+                    })
+            data["fake_breakout_analysis"] = fake_status
+
+            # Hero-Zero screening on expiry day 13:15-14:00 IST
+            now_ist = datetime.now(IST)
+            hhmm = now_ist.hour * 100 + now_ist.minute
+            is_today_expiry = data["chain_expiry"] in {
+                now_ist.strftime("%Y-%m-%d"),
+                now_ist.strftime("%d-%b-%Y"),
+                now_ist.strftime("%d%b%Y").upper(),
+            }
+            hz = {"is_hero_zero_candidate": False, "recommendation": "NO_HERO_ZERO_TRADE"}
+            if is_today_expiry and 1315 <= hhmm <= 1400 and trade_action and not full_chain.empty:
+                is_call_hz = trade_action == "BUY CALL"
+                prem_col = "call_ltp" if is_call_hz else "put_ltp"
+                hz_rows = full_chain[
+                    (full_chain[prem_col] >= 3.0)
+                    & (full_chain[prem_col] <= 50.0)
+                    & (((full_chain["strike"] - spot).abs() / spot) <= 0.015)
+                ].copy()
+                if not hz_rows.empty:
+                    hz_rows["dist"] = (hz_rows["strike"] - spot).abs()
+                    pick = hz_rows.sort_values("dist").iloc[0]
+                    ep = float(pick[prem_col])
+                    hz = {
+                        "is_hero_zero_candidate": True,
+                        "recommendation": trade_action,
+                        "reason": f"Expiry-day hero-zero candidate aligned with {direction}.",
+                        "contract": f"{symbol} {int(pick['strike'])} {'CE' if is_call_hz else 'PE'}",
+                        "entry_premium": round(ep, 2),
+                        "target_1_premium": round(ep * 2.5, 2),
+                        "target_2_premium": round(ep * 4.0, 2),
+                        "stop_loss_premium": round(max(1.0, ep * 0.45), 2),
+                        "target_multiplier": "3.0x",
+                        "expected_holding_time": "13:15 - 15:15 IST",
+                    }
+            data["hero_zero_analysis"] = hz
+            archive_summary = _update_signal_and_setup_archive(
+                db, symbol, data, live_signal, full_chain, now_ist
+            )
+            if archive_summary:
+                data["signal_archive_stats"] = archive_summary
+
             notification = _trade_notification_payload(
                 symbol, data["deep_analysis"], live_signal
             )
             data["spot_history"] = list(_chart_history[symbol])
-            data["fetched_at"] = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
-            feed = get_live_status(symbol)
-            chain_source = "Angel One BSE option chain" if symbol == "SENSEX" else "NSE option chain"
+            data["fetched_at"] = now_ist.strftime("%Y-%m-%d %H:%M:%S")
+            chain_source = "Angel One BSE option chain" if symbol == "SENSEX" else "NSE/Angel One option chain"
             source = (
                 "Angel One live quote"
                 if feed.get("connected") and (feed.get("tick_age") or 0) <= 30
                 else chain_source
             )
             data["market_status_str"] = (
-                f"OPEN | {CONFIG.get('refresh_minutes', 5)} MIN ANALYSIS | {source} | "
+                f"OPEN | {CONFIG.get('refresh_minutes', 3)} MIN ANALYSIS | {source} | "
                 f"{data['fetched_at']}"
             )
             data["oi_trend_reading"] = _get_oi_trend_reading(symbol)
@@ -551,6 +692,109 @@ def build_full_analysis(symbol, db=None):
     except Exception as e:
         log.error(f"Sync error for {symbol}: {e}")
         return False
+
+def _update_signal_and_setup_archive(db, symbol, data, live_signal, full_chain, now_ist):
+    """Persist triggered CE/PE trades and daily setup performance for real backtesting."""
+    if db is None:
+        return {}
+    try:
+        doc_ref = db.collection("option_backtest_archive").document("summary")
+        snap = doc_ref.get(timeout=3)
+        archive = (snap.to_dict() or {}) if snap.exists else {}
+        trades = list(archive.get("trades") or [])
+        today_str = now_ist.strftime("%Y-%m-%d")
+        now_str = now_ist.strftime("%Y-%m-%d %H:%M:%S")
+        expiry_str = str(data.get("chain_expiry") or "")
+
+        # 1. Monitor existing OPEN trades for Target Hit / Stop Hit
+        updated_trades = []
+        for t in trades:
+            if not isinstance(t, dict):
+                continue
+            if t.get("status") == "OPEN" and t.get("symbol") == symbol:
+                strike = float(t.get("strike") or 0)
+                side = t.get("option_type")
+                tgt = float(t.get("target_premium") or 0)
+                sl = float(t.get("stop_loss_premium") or 0)
+                row = full_chain[(full_chain["strike"] - strike).abs() < 0.5] if not full_chain.empty else full_chain
+                ltp = 0.0
+                if not row.empty:
+                    ltp = float(row.iloc[0]["call_ltp" if side == "CE" else "put_ltp"] or 0)
+                if ltp > 0 and tgt > 0 and ltp >= tgt:
+                    t["status"] = "TARGET_HIT"
+                    t["exit_premium"] = round(ltp, 2)
+                    t["resolved_at"] = now_str
+                elif ltp > 0 and sl > 0 and ltp <= sl:
+                    t["status"] = "STOP_HIT"
+                    t["exit_premium"] = round(ltp, 2)
+                    t["resolved_at"] = now_str
+                elif t.get("date") and t.get("date") != today_str and expiry_str and t.get("expiry") != expiry_str:
+                    t["status"] = "EXPIRED"
+                    t["resolved_at"] = now_str
+            updated_trades.append(t)
+
+        # 2. Record new CE/PE trade if not duplicated within 15 minutes
+        if live_signal and live_signal.get("action") in ("BUY CALL", "BUY PUT"):
+            contract = str(live_signal.get("recommended_contract") or "")
+            recent_dup = any(
+                t.get("symbol") == symbol and t.get("contract") == contract and t.get("date") == today_str and t.get("status") == "OPEN"
+                for t in updated_trades
+            )
+            if not recent_dup and contract:
+                updated_trades.append({
+                    "date": today_str,
+                    "created_at": now_str,
+                    "symbol": symbol,
+                    "contract": contract,
+                    "option_type": live_signal.get("option_type", ""),
+                    "strike": float(live_signal.get("strike") or 0),
+                    "entry_premium": float(live_signal.get("estimated_premium") or 0),
+                    "target_premium": float(live_signal.get("target_premium") or 0),
+                    "stop_loss_premium": float(live_signal.get("stop_loss_premium") or 0),
+                    "expiry": expiry_str,
+                    "status": "OPEN",
+                    "exit_premium": 0.0,
+                    "resolved_at": "",
+                })
+        updated_trades = updated_trades[-150:]
+
+        # 3. Daily setup health monitoring
+        daily_setups = dict(archive.get("daily_setups") or {})
+        day_bucket = dict(daily_setups.get(today_str) or {})
+        day_bucket[symbol] = {
+            "spot": float(data.get("spot_price") or 0),
+            "pcr_oi": float(data.get("pcr_oi") or 0),
+            "signal": str(data.get("final_signal") or "Neutral"),
+            "setup_status": str((data.get("deep_analysis") or {}).get("direction") or "WAIT"),
+            "hero_zero": bool((data.get("hero_zero_analysis") or {}).get("is_hero_zero_candidate")),
+            "updated_at": now_str,
+        }
+        daily_setups[today_str] = day_bucket
+        # keep last 30 days
+        for old_day in sorted(daily_setups.keys())[:-30]:
+            daily_setups.pop(old_day, None)
+
+        target_hits = sum(1 for t in updated_trades if t.get("status") == "TARGET_HIT")
+        stop_hits = sum(1 for t in updated_trades if t.get("status") == "STOP_HIT")
+        open_count = sum(1 for t in updated_trades if t.get("status") == "OPEN")
+        summary = {
+            "total_signals": len(updated_trades),
+            "target_hits": target_hits,
+            "stop_hits": stop_hits,
+            "open_count": open_count,
+            "win_rate_pct": round((target_hits * 100.0 / (target_hits + stop_hits)), 1) if (target_hits + stop_hits) > 0 else None,
+        }
+        doc_ref.set({
+            "trades": updated_trades,
+            "daily_setups": daily_setups,
+            "summary": summary,
+            "updated_at": now_str,
+        }, merge=True)
+        return summary
+    except Exception as exc:
+        log.debug("Signal archive update skipped for %s: %s", symbol, exc)
+        return {}
+
 
 def main_loop(run_once=False):
     SYMBOLS = OPTION_SYMBOLS

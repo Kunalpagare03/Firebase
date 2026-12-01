@@ -13,12 +13,43 @@ def _normal_cdf(value):
 def _days_to_expiry(expiry):
     if not expiry:
         return None
-    for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d"):
+    clean = str(expiry).strip().upper()
+    for fmt in ("%d-%b-%Y", "%d%b%Y", "%d-%m-%Y", "%Y-%m-%d", "%d-%B-%Y"):
         try:
-            return max((datetime.strptime(expiry, fmt).date() - date.today()).days, 0.0)
+            return max((datetime.strptime(clean, fmt).date() - date.today()).days, 0.0)
         except ValueError:
             continue
     return None
+
+
+def _bs_price(spot, strike, t, sigma, r=0.07, is_call=True):
+    root_t = math.sqrt(t)
+    d1 = (math.log(spot / strike) + (r + 0.5 * sigma * sigma) * t) / (sigma * root_t)
+    d2 = d1 - sigma * root_t
+    disc = math.exp(-r * t)
+    if is_call:
+        return spot * _normal_cdf(d1) - strike * disc * _normal_cdf(d2)
+    return strike * disc * _normal_cdf(-d2) - spot * _normal_cdf(-d1)
+
+
+def implied_volatility_from_ltp(spot, strike, expiry, option_ltp, is_call=True, risk_free_rate=0.07):
+    """Estimate implied volatility (%) via bisection when exchange IV is missing."""
+    days = _days_to_expiry(expiry)
+    if not spot or not strike or not option_ltp or option_ltp <= 0 or days is None:
+        return None
+    t = max(days / 365.0, 1.0 / 365.0)
+    intrinsic = max(0.0, spot - strike) if is_call else max(0.0, strike - spot)
+    if option_ltp <= intrinsic * 0.99:
+        return 14.0
+    lo, hi = 0.03, 2.5
+    for _ in range(28):
+        mid = 0.5 * (lo + hi)
+        val = _bs_price(spot, strike, t, mid, risk_free_rate, is_call=is_call)
+        if val < option_ltp:
+            lo = mid
+        else:
+            hi = mid
+    return round(0.5 * (lo + hi) * 100.0, 2)
 
 
 def black_scholes_greeks(spot, strike, expiry, volatility, risk_free_rate=0.07):
@@ -50,8 +81,14 @@ def analyze_chain_greeks(df, spot, expiry=None):
         return {"available": False, "reason": "Spot or option chain unavailable"}
     row = df.iloc[(df["strike"] - float(spot)).abs().argmin()]
     expiry = expiry or row.get("expiry")
-    call = black_scholes_greeks(spot, row["strike"], expiry, row["call_iv"])
-    put = black_scholes_greeks(spot, row["strike"], expiry, row["put_iv"])
+    call_iv = row.get("call_iv") or 0.0
+    put_iv = row.get("put_iv") or 0.0
+    if (not call_iv or call_iv <= 0) and (row.get("call_ltp") or 0) > 0:
+        call_iv = implied_volatility_from_ltp(spot, row["strike"], expiry, row["call_ltp"], is_call=True) or 0.0
+    if (not put_iv or put_iv <= 0) and (row.get("put_ltp") or 0) > 0:
+        put_iv = implied_volatility_from_ltp(spot, row["strike"], expiry, row["put_ltp"], is_call=False) or 0.0
+    call = black_scholes_greeks(spot, row["strike"], expiry, call_iv)
+    put = black_scholes_greeks(spot, row["strike"], expiry, put_iv)
     if call is None or put is None:
         return {"available": False, "reason": "Valid expiry and IV unavailable"}
     directional = "Positive directional delta" if call["call_delta"] > 0.5 else "Negative directional delta"

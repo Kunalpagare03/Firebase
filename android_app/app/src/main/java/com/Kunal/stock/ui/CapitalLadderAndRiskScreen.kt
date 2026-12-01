@@ -17,9 +17,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
 
 private val BgDeep     = Color(0xFF0F081D)
 private val BgCard     = Color(0xFF18102B)
@@ -44,9 +46,14 @@ data class CapitalStage(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CapitalLadderAndRiskScreen() {
-    var capitalText by remember { mutableStateOf("500000") } // Default Rs 5 Lakhs
-    val capital = capitalText.toDoubleOrNull() ?: 500_000.0
+fun CapitalLadderAndRiskScreen(
+    viewModel: OptionSentimentViewModel = viewModel()
+) {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { viewModel.ensureInitialized(context) }
+    val savedCapital by viewModel.tradingCapital.collectAsState()
+    var capitalText by remember(savedCapital) { mutableStateOf(savedCapital.toLong().toString()) }
+    val capital = capitalText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: savedCapital
 
     // Sizing & Risk calculations from Part C6 & Part A14
     val maxStructureLossAllowed = capital * 0.05 // 5% max loss per structure
@@ -66,16 +73,16 @@ fun CapitalLadderAndRiskScreen() {
             CapitalStage(
                 stageNum = 0,
                 rangeText = "₹5,000 to ₹50,000",
-                mode = "PAPER ONLY",
-                allowedStructures = "Zero live trades. ATM calls cost ₹8,453 (more than account). Every READY is paper-tracked.",
-                graduationRequirement = "60 days of paper results + capital reaches ₹50,000 through monthly top-up.",
+                mode = "MICRO BUYING",
+                allowedStructures = "Strict OTM/ATM option buying with defined max risk <= 3% daily limit; avoid wide unhedged short condors.",
+                graduationRequirement = "60 trading days of discipline + capital grows to ₹50,000.",
                 isCurrent = currentStageNum == 0
             ),
             CapitalStage(
                 stageNum = 1,
                 rangeText = "₹50,000 to ₹3 Lakh",
-                mode = "RESTRICTED LIVE",
-                allowedStructures = "LIVE only if smallest structure max loss <= 5% of capital (₹14,000 requires ₹3L+). Savings to Nifty 50 index fund.",
+                mode = "DEFINED SPREADS",
+                allowedStructures = "LIVE bull call / bear put debit spreads and tight condors where max loss <= 5% of capital.",
                 graduationRequirement = "Capital reaches ₹3 Lakh.",
                 isCurrent = currentStageNum == 1
             ),
@@ -99,7 +106,7 @@ fun CapitalLadderAndRiskScreen() {
                 stageNum = 4,
                 rangeText = "₹10 Lakh+",
                 mode = "SCALE TO 2 LOTS",
-                allowedStructures = "2 lots, or add monthly Bank Nifty / Fin Nifty expiries once they reach 100 paper expiries.",
+                allowedStructures = "2 lots across NIFTY, SENSEX, and monthly BANKNIFTY setups within 5% per-structure risk cap.",
                 graduationRequirement = "Disciplined multi-year compounding.",
                 isCurrent = currentStageNum == 4
             )
@@ -123,14 +130,14 @@ fun CapitalLadderAndRiskScreen() {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "🧗 Capital Ladder & Risk Budget (Part A14 & C6)",
+                        text = "🧗 Capital Ladder & Risk Budget (Live Persisted)",
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 15.sp,
                         color = TextHigh
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Enforces survival-first sizing: from ₹5,000 savings to ₹10 Lakh live condors.",
+                        text = "Auto-drives recommended lot sizing & risk caps across all live CE/PE option signals.",
                         fontSize = 11.sp,
                         color = TextMid
                     )
@@ -138,7 +145,12 @@ fun CapitalLadderAndRiskScreen() {
 
                     OutlinedTextField(
                         value = capitalText,
-                        onValueChange = { capitalText = it },
+                        onValueChange = { input ->
+                            capitalText = input
+                            input.toDoubleOrNull()?.takeIf { it >= 1_000.0 }?.let {
+                                viewModel.updateCapital(context, it)
+                            }
+                        },
                         label = { Text("Trading Capital (₹)") },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp),
@@ -189,7 +201,7 @@ fun CapitalLadderAndRiskScreen() {
                     RiskRuleRow("Max Daily Trades", "3 trades per day")
                     RiskRuleRow("Hero-Zero Budget", "0.25% of capital = ₹${"%,.0f".format(heroZeroBudget)} per expiry")
                     RiskRuleRow("Time Cutoff", "No new entries after 13:30 (except 13:15 Hero-Zero)")
-                    RiskRuleRow("Peak Drawdown Rule", "15% drop from peak -> drop 1 stage & paper-trade 20 trades")
+                    RiskRuleRow("Peak Drawdown Rule", "15% drop from peak -> step down 1 stage & halve lot size for 20 trades")
                 }
             }
         }

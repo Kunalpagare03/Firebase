@@ -316,9 +316,9 @@ fun MainScreen(userEmail: String, onLogout: () -> Unit) {
             modifier = Modifier.padding(inner).background(BgDeep)
         ) {
             composable("options")     { OptionSentimentScreen(optionViewModel) }
-            composable("calm_radar")  { CalmAndGhostRadarScreen() }
+            composable("calm_radar")  { CalmAndGhostRadarScreen(optionViewModel) }
             composable("oi_setups")   { OiTrendAndSetupsScreen(optionViewModel) }
-            composable("capital")     { CapitalLadderAndRiskScreen() }
+            composable("capital")     { CapitalLadderAndRiskScreen(optionViewModel) }
         }
     }
 }

@@ -541,6 +541,134 @@ fun runFullAgentPipeline(symbol: String, spotPrice: Double): FullAgentPipelineRe
     return FullAgentPipelineResult(optCluster, futCluster, master)
 }
 
+fun runRealAgentPipeline(data: com.Kunal.stock.data.OptionSentimentData): FullAgentPipelineResult {
+    val q = data.quantOptionChain
+    val c = data.directionalConsensus
+    val spot = data.spotPrice
+
+    val greeksBias = when {
+        data.callDelta > 0.54 -> "BULLISH"
+        data.callDelta in 0.01..0.46 -> "BEARISH"
+        else -> "NEUTRAL"
+    }
+    val greeksConf = if (data.callDelta > 0.0) (60 + (abs(data.callDelta - 0.5) * 120).toInt()).coerceIn(50, 92) else 45
+    val greeksAgent = AgentStatus(
+        agentName = "Greeks Engine (BS)",
+        cluster = "OPTIONS",
+        status = "DONE",
+        outputSummary = if (data.callDelta > 0.0 || data.gamma > 0.0) {
+            "Call Δ ${String.format("%.3f", data.callDelta)} · Put Δ ${String.format("%.3f", data.putDelta)} · Γ ${String.format("%.5f", data.gamma)} · V ${String.format("%.2f", data.vega)}"
+        } else {
+            data.greeksSummary.ifBlank { "Awaiting live ATM IV & expiry" }
+        },
+        signalBias = greeksBias,
+        confidence = greeksConf
+    )
+
+    val skew = q.ivSkewPct ?: 0.0
+    val ivBias = when {
+        skew < -1.5 -> "BULLISH"
+        skew > 1.5 -> "BEARISH"
+        else -> "NEUTRAL"
+    }
+    val ivAgent = AgentStatus(
+        agentName = "IV Smile & Skew Agent",
+        cluster = "OPTIONS",
+        status = "DONE",
+        outputSummary = "${q.ivSkewRead} · ${q.gexRegime}",
+        signalBias = ivBias,
+        confidence = (55 + (abs(skew) * 8).toInt()).coerceIn(50, 90)
+    )
+
+    val oiScore = c.rawOptionFlowScore
+    val oiBias = when {
+        oiScore >= 0.15 || data.pcrOi >= 1.15 -> "BULLISH"
+        oiScore <= -0.15 || (data.pcrOi in 0.01..0.88) -> "BEARISH"
+        else -> "NEUTRAL"
+    }
+    val cw = q.callWallStrike ?: data.resistanceZones.firstOrNull() ?: 0.0
+    val pw = q.putWallStrike ?: data.supportZones.firstOrNull() ?: 0.0
+    val oiAgent = AgentStatus(
+        agentName = "OI Walls & PCR Agent",
+        cluster = "OPTIONS",
+        status = "DONE",
+        outputSummary = "PCR ${String.format("%.2f", data.pcrOi)} · Call Wall ₹${String.format("%,.0f", cw)} · Put Wall ₹${String.format("%,.0f", pw)} · ${data.oiDirectionalRead.ifBlank { "Balanced" }}",
+        signalBias = oiBias,
+        confidence = (55 + (abs(oiScore) * 40).toInt()).coerceIn(50, 92)
+    )
+
+    val optCluster = computeOptionsManager(greeksAgent, ivAgent, oiAgent)
+
+    // Real underlying price action / volume flow cluster (replaces seeded Futures cluster)
+    val paScore = c.priceActionScore
+    val paBias = if (paScore >= 0.15) "BULLISH" else if (paScore <= -0.15) "BEARISH" else "NEUTRAL"
+    val lsAgent = AgentStatus(
+        agentName = "Momentum & EMA Agent",
+        cluster = "FUTURES",
+        status = "DONE",
+        outputSummary = "${c.emaRead} · 5m ${c.shortTermReturn5mPct?.let { String.format("%+.2f%%", it) } ?: "--"} · 15m ${c.shortTermReturn15mPct?.let { String.format("%+.2f%%", it) } ?: "--"} · RSI ${c.rsiValue?.let { String.format("%.1f", it) } ?: data.rsi}",
+        signalBias = paBias,
+        confidence = (55 + (abs(paScore) * 40).toInt()).coerceIn(50, 92)
+    )
+
+    val structBias = when {
+        data.chartTrend.contains("Bull", ignoreCase = true) -> "BULLISH"
+        data.chartTrend.contains("Bear", ignoreCase = true) -> "BEARISH"
+        else -> "NEUTRAL"
+    }
+    val premAgent = AgentStatus(
+        agentName = "Structure & Level Agent",
+        cluster = "FUTURES",
+        status = "DONE",
+        outputSummary = "${data.chartTrend} (${data.chartPattern}) · Max Pain ₹${String.format("%,.0f", data.maxPain)} vs Spot ₹${String.format("%,.0f", spot)}",
+        signalBias = structBias,
+        confidence = (55 + (abs(c.structureScore) * 35).toInt()).coerceIn(50, 90)
+    )
+
+    val volBias = when {
+        data.marketPressure.contains("Buying", ignoreCase = true) || data.pcrVolume >= 1.1 -> "BULLISH"
+        data.marketPressure.contains("Selling", ignoreCase = true) || (data.pcrVolume in 0.01..0.88) -> "BEARISH"
+        else -> "NEUTRAL"
+    }
+    val delAgent = AgentStatus(
+        agentName = "Option Volume & Flow Agent",
+        cluster = "FUTURES",
+        status = "DONE",
+        outputSummary = "${data.marketPressure} · Vol PCR ${String.format("%.2f", data.pcrVolume)} · ${data.oiBuildupOverall.ifBlank { "Balanced" }}",
+        signalBias = volBias,
+        confidence = 70
+    )
+
+    val futCluster = computeFuturesManager(lsAgent, premAgent, delAgent)
+
+    val masterDir = when {
+        c.rawDirection == "BULLISH" -> "BULLISH"
+        c.rawDirection == "BEARISH" -> "BEARISH"
+        else -> "NEUTRAL"
+    }
+    val masterConf = (abs(c.rawCompositeScore) * 100.0).toInt().coerceIn(35, 95)
+    val finalSig = when {
+        masterDir == "BULLISH" && c.tradeEligible -> "BUY CE (CONFIRMED)"
+        masterDir == "BEARISH" && c.tradeEligible -> "BUY PE (CONFIRMED)"
+        masterDir == "BULLISH" -> "WATCH CE"
+        masterDir == "BEARISH" -> "WATCH PE"
+        else -> "WAIT"
+    }
+    val trendLock = optCluster.clusterBias != "NEUTRAL" && futCluster.clusterBias != "NEUTRAL" && optCluster.clusterBias != futCluster.clusterBias
+    val master = MasterConsensus(
+        finalDirection = masterDir,
+        finalSignal = finalSig,
+        macroTrend = optCluster.clusterBias,
+        microTrend = futCluster.clusterBias,
+        trendAlignmentLock = trendLock,
+        trendLockReason = if (trendLock) "OI cluster (${optCluster.clusterBias}) diverges from Price cluster (${futCluster.clusterBias})." else "",
+        overallConfidence = masterConf,
+        crossClusterInsight = "Real chain & spot telemetry: ${q.institutionalRead.ifBlank { data.analysisSummary }}",
+        riskParameterStatus = if (c.tradeEligible) "LIVE CONFIRMED" else "WATCH GATE"
+    )
+    return FullAgentPipelineResult(optCluster, futCluster, master)
+}
+
 // ── Ledger helpers ────────────────────────────────────────────────────
 fun serializeSignalPayload(p: FuturesSignalPayload): String {
     if (!p.isActive) return "NO ACTIVE SIGNAL"
@@ -599,7 +727,7 @@ fun getOfficialLotSize(symbol: String): Int = when (symbol.uppercase().trim()) {
 
 data class V8StrategyCard(
     val setupName: String,
-    val mode: String,          // LIVE | PAPER | BIAS | INFO | WARN
+    val mode: String,          // LIVE | EXPIRY | INTRADAY | BIAS | INFO
     val stage: String,         // READY | FORMING | CANCELLED | EXIT
     val underlying: String,
     val summary: String,
@@ -698,7 +826,7 @@ fun evaluateV8OptionSetups(symbol: String, spotPrice: Double, vix: Double = 14.5
     list.add(
         V8StrategyCard(
             setupName = "Afternoon Hero Zero",
-            mode = "PAPER",
+            mode = "EXPIRY",
             stage = "READY",
             underlying = upper,
             summary = "13:15 Expiry Direction | ATM/0.25% OTM Strike",
@@ -712,7 +840,7 @@ fun evaluateV8OptionSetups(symbol: String, spotPrice: Double, vix: Double = 14.5
     list.add(
         V8StrategyCard(
             setupName = "9:20 Short Straddle",
-            mode = "PAPER",
+            mode = "INTRADAY",
             stage = "READY",
             underlying = upper,
             summary = "09:20 AM ATM Short Straddle at strike $atm",

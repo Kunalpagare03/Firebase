@@ -1,16 +1,22 @@
 package com.Kunal.stock.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.Kunal.stock.data.FirestoreRepository
 import com.Kunal.stock.data.LiveQuote
+import com.Kunal.stock.data.LocalPostgresSyncClient
 import com.Kunal.stock.data.OptionSentimentData
 import com.Kunal.stock.data.ScanStatus
 import com.Kunal.stock.data.StockScanItem
 import com.Kunal.stock.data.UiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 class OptionSentimentViewModel(
     private val repository: FirestoreRepository = FirestoreRepository()
@@ -18,6 +24,80 @@ class OptionSentimentViewModel(
 
     private val _selectedSymbol = MutableStateFlow("NIFTY")
     val selectedSymbol: StateFlow<String> = _selectedSymbol.asStateFlow()
+
+    private val _tradingCapital = MutableStateFlow(500_000.0)
+    val tradingCapital: StateFlow<Double> = _tradingCapital.asStateFlow()
+
+    private val _localLiveQuote = MutableStateFlow<LiveQuote?>(null)
+    val localLiveQuote: StateFlow<LiveQuote?> = _localLiveQuote.asStateFlow()
+
+    private val _localLinkStatus = MutableStateFlow("Searching for the PC quote service")
+    val localLinkStatus: StateFlow<String> = _localLinkStatus.asStateFlow()
+
+    private val _yahooFallbackSpot = MutableStateFlow(0.0 to 0L)
+    val yahooFallbackSpot: StateFlow<Pair<Double, Long>> = _yahooFallbackSpot.asStateFlow()
+
+    private var feedSyncJob: Job? = null
+    private var syncedAppContext: Context? = null
+
+    fun ensureInitialized(context: Context) {
+        val appCtx = context.applicationContext
+        if (syncedAppContext == null) {
+            syncedAppContext = appCtx
+            val prefs = appCtx.getSharedPreferences("kquant_capital_prefs", Context.MODE_PRIVATE)
+            val savedCap = prefs.getFloat("trading_capital", 500_000f).toDouble()
+            if (savedCap.isFinite() && savedCap >= 1_000.0) {
+                _tradingCapital.value = savedCap
+            }
+            startLiveFeedSync(appCtx)
+        }
+    }
+
+    fun updateCapital(context: Context, capital: Double) {
+        if (!capital.isFinite() || capital <= 0.0) return
+        _tradingCapital.value = capital
+        context.applicationContext
+            .getSharedPreferences("kquant_capital_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putFloat("trading_capital", capital.toFloat())
+            .apply()
+    }
+
+    private fun startLiveFeedSync(appCtx: Context) {
+        feedSyncJob?.cancel()
+        feedSyncJob = viewModelScope.launch {
+            launch {
+                _selectedSymbol.collectLatest { sym ->
+                    _localLiveQuote.value = null
+                    _localLinkStatus.value = "Searching for the PC quote service"
+                    while (isActive) {
+                        try {
+                            val q = LocalPostgresSyncClient.fetchLiveQuote(appCtx, sym)
+                            _localLiveQuote.value = q
+                            _localLinkStatus.value = if (q != null) "PC link active" else "PC reached; waiting for $sym"
+                            delay(1000)
+                        } catch (e: IOException) {
+                            _localLinkStatus.value = e.localizedMessage?.takeIf { it.isNotBlank() }?.take(120)
+                                ?: "Local PC quote link unavailable"
+                            delay(10_000)
+                        }
+                    }
+                }
+            }
+            launch {
+                _selectedSymbol.collectLatest { sym ->
+                    _yahooFallbackSpot.value = 0.0 to 0L
+                    while (isActive) {
+                        val price = LivePriceFetcher.fetchPrice(sym)
+                        if (price != null && price.isFinite() && price > 0.0) {
+                            _yahooFallbackSpot.value = price to System.currentTimeMillis()
+                        }
+                        delay(15_000)
+                    }
+                }
+            }
+        }
+    }
 
     val scanStatus: StateFlow<ScanStatus> = repository.streamOptionStatus()
         .stateIn(

@@ -138,10 +138,21 @@ def analyze_price_structure(values):
         detected = "Rectangle Channel BREAKDOWN"
         confidence = 0.80; is_breakout = True
 
-    # Trend Read
+    # Trend Read — evaluate active intraday/recent trajectory (EMA + recent slope),
+    # not an arbitrary 120-tick lookback from days earlier.
+    recent_window = prices_arr[-30:] if len(prices_arr) >= 30 else prices_arr
+    ema_fast = float(pd.Series(recent_window).ewm(span=9, adjust=False).mean().iloc[-1])
+    ema_slow = float(pd.Series(recent_window).ewm(span=21, adjust=False).mean().iloc[-1])
+    slope_start = float(recent_window[0])
     trend = "Neutral"
-    if curr > prices_arr[0]: trend = "Bullish"
-    elif curr < prices_arr[0]: trend = "Bearish"
+    if ema_fast > ema_slow * 1.0002 and curr >= slope_start:
+        trend = "Bullish"
+    elif ema_fast < ema_slow * 0.9998 and curr <= slope_start:
+        trend = "Bearish"
+    elif curr > ema_slow * 1.0005:
+        trend = "Bullish"
+    elif curr < ema_slow * 0.9995:
+        trend = "Bearish"
 
     return {
         "trend": trend,

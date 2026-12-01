@@ -114,6 +114,7 @@ data class OptionSentimentData(
     val multiHorizonProbabilities: MultiHorizonProbabilities = MultiHorizonProbabilities(),
     val fakeBreakoutAnalysis: FakeBreakoutAnalysis = FakeBreakoutAnalysis(),
     val directionalConsensus: OptionDirectionalConsensus = OptionDirectionalConsensus(),
+    val watchTradeSignal: LiveTradeSignal = LiveTradeSignal(),
     val oiTrendReading: OiTrendReading = OiTrendReading()
 )
 

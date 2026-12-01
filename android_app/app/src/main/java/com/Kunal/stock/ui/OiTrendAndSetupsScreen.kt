@@ -1,6 +1,5 @@
 package com.Kunal.stock.ui
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -9,8 +8,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -20,7 +17,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.Kunal.stock.data.OptionSentimentData
+import com.Kunal.stock.data.UiState
+import com.Kunal.stock.data.OptionSignalConsensus
 import kotlinx.coroutines.delay
+import java.util.Locale
+import kotlin.math.abs
 
 private val BgDeep     = Color(0xFF0F081D)
 private val BgCard     = Color(0xFF18102B)
@@ -48,7 +51,9 @@ data class OiReading(
     val maxPain: Double,
     val expectedMove: Double,
     val trendScore: Int, // -4 to +4
-    val verdict: String
+    val verdict: String,
+    val dataSource: String,
+    val recommendedOption: String
 )
 
 data class OptionSetupRule(
@@ -62,88 +67,177 @@ data class OptionSetupRule(
     val statsWinRate: String
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun OiTrendAndSetupsScreen() {
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: 11 OI Formulas (oi_trend.py), 1: Option Setups Catalog
-    var selectedIndex by remember { mutableStateOf("NIFTY") }
+private fun computeLiveOiReading(
+    symbol: String,
+    data: OptionSentimentData?,
+    yahooSpot: Double?
+): OiReading {
+    val spot = data?.spotPrice?.takeIf { it > 0.0 }
+        ?: yahooSpot?.takeIf { it > 0.0 }
+        ?: LivePriceFetcher.getBestPrice(symbol)
 
-    var liveSpots by remember {
-        mutableStateOf(mapOf("NIFTY" to 25518.0, "BANKNIFTY" to 63260.0, "SENSEX" to 82970.0))
+    if (data == null || data.symbol != symbol) {
+        return OiReading(
+            symbol = symbol,
+            spot = spot,
+            futurePriceChg = 0.0,
+            futureOiChg = 0.0,
+            buildupClass = "Loading Firestore chain...",
+            pcr = 1.0,
+            freshPosRatio = 0.0,
+            writerBias = 0.0,
+            callWall = kotlin.math.round((spot * 1.012) / 100.0) * 100.0,
+            putWall = kotlin.math.round((spot * 0.988) / 100.0) * 100.0,
+            maxPain = kotlin.math.round(spot / 50.0) * 50.0,
+            expectedMove = kotlin.math.round(spot * 0.009 * 10.0) / 10.0,
+            trendScore = 0,
+            verdict = "WAITING FOR CHAIN DATA",
+            dataSource = "Spot Sync Only",
+            recommendedOption = "Loading..."
+        )
     }
 
+    val oiTr = data.oiTrendReading
+    val useHistoricalTr = oiTr.available && oiTr.pcr != null && oiTr.pcr > 0.0
+
+    val pcr = (oiTr.pcr?.takeIf { useHistoricalTr } ?: data.pcrOi).takeIf { it > 0.0 } ?: 1.0
+
+    // Near-ATM rows for Writer Bias, dPCR, Call/Put Wall, ATM straddle move
+    val nearRows = data.optionChain.filter {
+        it.strike > 0.0 && spot > 0.0 && abs(it.strike - spot) / spot <= 0.03
+    }
+    val callDeltaSum = nearRows.sumOf { it.callOiChange }.toDouble()
+    val putDeltaSum = nearRows.sumOf { it.putOiChange }.toDouble()
+    val totalNearOi = nearRows.sumOf { it.callOi + it.putOi }.toDouble().coerceAtLeast(1.0)
+    val totalAbsDelta = (abs(callDeltaSum) + abs(putDeltaSum)).coerceAtLeast(1.0)
+
+    val dpcr = if (useHistoricalTr) oiTr.dpcr
+    else if (callDeltaSum > 0 && putDeltaSum > 0) (putDeltaSum / callDeltaSum)
+    else if (totalAbsDelta > 1.0) ((putDeltaSum - callDeltaSum) / totalAbsDelta)
+    else 0.0
+
+    val writerBias = if (useHistoricalTr) oiTr.writerBias
+    else ((putDeltaSum - callDeltaSum) / totalAbsDelta).coerceIn(-1.0, 1.0)
+
+    val callWall = oiTr.callWall?.takeIf { useHistoricalTr && it > 0.0 }
+        ?: data.resistanceZones.firstOrNull()?.takeIf { it > 0.0 }
+        ?: nearRows.maxByOrNull { it.callOi }?.strike
+        ?: (kotlin.math.round((spot * 1.012) / 100.0) * 100.0)
+
+    val putWall = oiTr.putWall?.takeIf { useHistoricalTr && it > 0.0 }
+        ?: data.supportZones.firstOrNull()?.takeIf { it > 0.0 }
+        ?: nearRows.maxByOrNull { it.putOi }?.strike
+        ?: (kotlin.math.round((spot * 0.988) / 100.0) * 100.0)
+
+    val maxPain = oiTr.maxPain?.takeIf { useHistoricalTr && it > 0.0 }
+        ?: data.maxPain.takeIf { it > 0.0 }
+        ?: (kotlin.math.round(spot / 50.0) * 50.0)
+
+    val atmRow = data.optionChain.minByOrNull { abs(it.strike - spot) }
+    val atmStraddle = if (atmRow != null && atmRow.callLtp > 0 && atmRow.putLtp > 0) {
+        (atmRow.callLtp + atmRow.putLtp) * 0.85
+    } else null
+    val expectedMove = oiTr.expectedMove?.takeIf { useHistoricalTr && it > 0.0 }
+        ?: atmStraddle
+        ?: (kotlin.math.round(spot * 0.009 * 10.0) / 10.0)
+
+    val futPriceChg = oiTr.futuresChangePct?.takeIf { useHistoricalTr }
+        ?: data.priceChangePct
+    val futOiChg = oiTr.oiChangePct?.takeIf { useHistoricalTr }
+        ?: ((putDeltaSum + callDeltaSum) / totalNearOi * 100.0)
+
+    val buildupClass = if (useHistoricalTr) {
+        oiTr.buildup
+    } else {
+        when {
+            data.oiBuildupOverall.contains("Bullish", ignoreCase = true) && futPriceChg >= 0 -> "LONG BUILD-UP (+1)"
+            data.oiBuildupOverall.contains("Bearish", ignoreCase = true) && futPriceChg <= 0 -> "SHORT BUILD-UP (-1)"
+            putDeltaSum > callDeltaSum * 1.15 -> "PUT WRITING SUPPORT (+1)"
+            callDeltaSum > putDeltaSum * 1.15 -> "CALL WRITING RESISTANCE (-1)"
+            else -> data.oiBuildupOverall.ifBlank { "BALANCED / NEUTRAL (0)" }
+        }
+    }
+
+    val consensus = OptionSignalConsensus.evaluate(data, spotQuoteFresh = false, optionChainFresh = data.optionChain.isNotEmpty())
+    val watchSig = OptionSignalConsensus.buildWatchSignal(data, consensus)
+
+    val trendScore = if (useHistoricalTr) {
+        oiTr.trendScore
+    } else {
+        var s = 0
+        if (pcr >= 1.1) s += 1 else if (pcr <= 0.9) s -= 1
+        if (writerBias >= 0.15) s += 1 else if (writerBias <= -0.15) s -= 1
+        if (consensus.rawDirection == "BULLISH") s += 1 else if (consensus.rawDirection == "BEARISH") s -= 1
+        if (maxPain > spot * 1.002) s += 1 else if (maxPain < spot * 0.998) s -= 1
+        s.coerceIn(-4, 4)
+    }
+
+    val verdict = when {
+        trendScore >= 2 -> "BULLISH (CE Side Bias)"
+        trendScore == 1 -> "MILD BULLISH (CE Bias)"
+        trendScore <= -2 -> "BEARISH (PE Side Bias)"
+        trendScore == -1 -> "MILD BEARISH (PE Bias)"
+        else -> "NEUTRAL / RANGE-BOUND"
+    }
+
+    val recText = if (watchSig.strike > 0.0) {
+        "${watchSig.action}: ${watchSig.recommendedContract} @ ₹${String.format(Locale.US, "%.2f", watchSig.estimatedPremium)}"
+    } else {
+        data.candidateContract.takeIf { it.isNotBlank() && it != "WAIT" } ?: "WAIT"
+    }
+
+    return OiReading(
+        symbol = symbol,
+        spot = spot,
+        futurePriceChg = kotlin.math.round(futPriceChg * 100.0) / 100.0,
+        futureOiChg = kotlin.math.round(futOiChg * 100.0) / 100.0,
+        buildupClass = buildupClass,
+        pcr = kotlin.math.round(pcr * 100.0) / 100.0,
+        freshPosRatio = kotlin.math.round(dpcr * 100.0) / 100.0,
+        writerBias = kotlin.math.round(writerBias * 100.0) / 100.0,
+        callWall = callWall,
+        putWall = putWall,
+        maxPain = maxPain,
+        expectedMove = kotlin.math.round(expectedMove * 100.0) / 100.0,
+        trendScore = trendScore,
+        verdict = verdict,
+        dataSource = if (useHistoricalTr) "NSE EOD Bhavcopy (${oiTr.exchangeDate})" else "Live Option Chain (${data.fetchedAt.ifBlank { "Session" }})",
+        recommendedOption = recText
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun OiTrendAndSetupsScreen(
+    viewModel: OptionSentimentViewModel = viewModel()
+) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val selectedSymbol by viewModel.selectedSymbol.collectAsState()
+    val uiState by viewModel.uiState.collectAsState()
+    val liveQuote by viewModel.liveQuote.collectAsState()
+
+    val activeIndex = if (selectedSymbol in listOf("NIFTY", "BANKNIFTY", "SENSEX")) selectedSymbol else "NIFTY"
+
+    var yahooSpots by remember { mutableStateOf<Map<String, Double>>(emptyMap()) }
     LaunchedEffect(Unit) {
         while (true) {
             val fetched = LivePriceFetcher.fetchPrices(listOf("NIFTY", "BANKNIFTY", "SENSEX"))
-            if (fetched.isNotEmpty()) {
-                liveSpots = liveSpots + fetched
-            }
+            if (fetched.isNotEmpty()) yahooSpots = yahooSpots + fetched
             delay(15_000)
         }
     }
 
-    val oiReadings = remember {
-        mapOf(
-            "NIFTY" to OiReading(
-                symbol = "NIFTY",
-                spot = 25518.0,
-                futurePriceChg = 0.95,
-                futureOiChg = 4.08,
-                buildupClass = "LONG BUILD-UP (+1)",
-                pcr = 1.53,
-                freshPosRatio = 1.0,
-                writerBias = 0.51,
-                callWall = 25800.0,
-                putWall = 25200.0,
-                maxPain = 25500.0,
-                expectedMove = 232.60,
-                trendScore = 2,
-                verdict = "BULLISH (CE Side Bias)"
-            ),
-            "BANKNIFTY" to OiReading(
-                symbol = "BANKNIFTY",
-                spot = 63260.0,
-                futurePriceChg = 2.34,
-                futureOiChg = -2.05,
-                buildupClass = "SHORT COVERING (+1)",
-                pcr = 1.20,
-                freshPosRatio = 0.28,
-                writerBias = 0.41,
-                callWall = 64000.0,
-                putWall = 62500.0,
-                maxPain = 63000.0,
-                expectedMove = 834.80,
-                trendScore = 2,
-                verdict = "BULLISH (CE Side Bias)"
-            ),
-            "SENSEX" to OiReading(
-                symbol = "SENSEX",
-                spot = 82970.0,
-                futurePriceChg = 0.82,
-                futureOiChg = 3.12,
-                buildupClass = "LONG BUILD-UP (+1)",
-                pcr = 1.35,
-                freshPosRatio = 0.45,
-                writerBias = 0.38,
-                callWall = 84000.0,
-                putWall = 82000.0,
-                maxPain = 83000.0,
-                expectedMove = 680.0,
-                trendScore = 1,
-                verdict = "MILD BULLISH (CE Bias)"
-            )
-        )
+    val rawData = (uiState as? UiState.Success)?.data
+    val mergedData = remember(rawData, liveQuote, activeIndex) {
+        if (rawData != null && rawData.symbol == activeIndex) {
+            val qSpot = liveQuote?.spotPrice?.takeIf { it.isFinite() && it > 0.0 }
+            if (qSpot != null) rawData.copy(spotPrice = qSpot) else rawData
+        } else null
     }
 
-    val baseReading = oiReadings[selectedIndex] ?: oiReadings["NIFTY"]!!
-    val dynamicSpot = liveSpots[selectedIndex] ?: baseReading.spot
-    val currentReading = baseReading.copy(
-        spot = dynamicSpot,
-        maxPain = kotlin.math.round(dynamicSpot / 50.0) * 50.0,
-        callWall = kotlin.math.round((dynamicSpot * 1.012) / 100.0) * 100.0,
-        putWall = kotlin.math.round((dynamicSpot * 0.988) / 100.0) * 100.0,
-        expectedMove = kotlin.math.round(dynamicSpot * 0.009 * 10.0) / 10.0
-    )
+    val currentReading = remember(activeIndex, mergedData, yahooSpots) {
+        computeLiveOiReading(activeIndex, mergedData, yahooSpots[activeIndex])
+    }
 
     val setupCatalog = remember {
         listOf(
@@ -205,7 +299,6 @@ fun OiTrendAndSetupsScreen() {
             .fillMaxSize()
             .background(BgDeep)
     ) {
-        // Tab Switcher
         Surface(
             color = BgCard,
             tonalElevation = 2.dp,
@@ -218,8 +311,8 @@ fun OiTrendAndSetupsScreen() {
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 listOf(
-                    0 to "🧮 11 OI Formulas (oi_trend.py)",
-                    1 to "📑 v8 Setup Cards (A4/A5/C4)"
+                    0 to "🧮 11 OI Formulas (Live)",
+                    1 to "📑 v8 Setup Cards"
                 ).forEach { (idx, label) ->
                     val isSelected = selectedTab == idx
                     Surface(
@@ -254,17 +347,16 @@ fun OiTrendAndSetupsScreen() {
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             if (selectedTab == 0) {
-                // ── INDEX CHIP SELECTOR ──
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         listOf("NIFTY", "BANKNIFTY", "SENSEX").forEach { sym ->
-                            val isSel = selectedIndex == sym
+                            val isSel = activeIndex == sym
                             FilterChip(
                                 selected = isSel,
-                                onClick = { selectedIndex = sym },
+                                onClick = { viewModel.setSymbol(sym) },
                                 label = { Text(sym, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal) },
                                 modifier = Modifier.weight(1f)
                             )
@@ -272,13 +364,19 @@ fun OiTrendAndSetupsScreen() {
                     }
                 }
 
-                // ── SUMMARY TREND SCORE CARD (F11) ──
                 item {
+                    val isBull = currentReading.trendScore > 0
+                    val isBear = currentReading.trendScore < 0
+                    val trendColor = when {
+                        isBull -> GreenUp
+                        isBear -> RedDown
+                        else -> NeonGold
+                    }
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(containerColor = BgCard),
-                        border = BorderStroke(1.dp, if (currentReading.trendScore >= 2) GreenUp else BorderClr)
+                        border = BorderStroke(1.dp, trendColor.copy(alpha = 0.65f))
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(
@@ -288,29 +386,34 @@ fun OiTrendAndSetupsScreen() {
                             ) {
                                 Column {
                                     Text(
-                                        text = "${currentReading.symbol} OI Trend Reading",
+                                        text = "${currentReading.symbol} Live OI & Trend",
                                         fontWeight = FontWeight.ExtraBold,
                                         fontSize = 16.sp,
                                         color = TextHigh
                                     )
                                     Text(
-                                        text = "Spot: ₹${"%,.1f".format(currentReading.spot)} • 495 Days Tested",
+                                        text = "Spot: ₹${"%,.2f".format(currentReading.spot)}",
                                         fontSize = 12.sp,
                                         color = TextMid
+                                    )
+                                    Text(
+                                        text = currentReading.dataSource,
+                                        fontSize = 10.sp,
+                                        color = NeonCyan
                                     )
                                 }
 
                                 Surface(
-                                    color = if (currentReading.trendScore >= 2) GreenUp.copy(0.18f) else BgCard2,
+                                    color = trendColor.copy(0.18f),
                                     shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(1.dp, if (currentReading.trendScore >= 2) GreenUp else BorderClr)
+                                    border = BorderStroke(1.dp, trendColor)
                                 ) {
                                     Text(
                                         text = "F11 Score: ${if (currentReading.trendScore > 0) "+${currentReading.trendScore}" else "${currentReading.trendScore}"}",
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                         fontWeight = FontWeight.ExtraBold,
                                         fontSize = 14.sp,
-                                        color = if (currentReading.trendScore >= 2) GreenUp else NeonGold
+                                        color = trendColor
                                     )
                                 }
                             }
@@ -323,22 +426,30 @@ fun OiTrendAndSetupsScreen() {
                                 text = "Verdict: ${currentReading.verdict}",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp,
-                                color = if (currentReading.trendScore >= 2) GreenUp else TextHigh
+                                color = trendColor
                             )
-                            Text(
-                                text = "Tested edge: Next day up 51.0% (ATM CE bought at close made -Rs 724 on average). Used as context, not blind buyer signal.",
-                                fontSize = 11.sp,
-                                color = TextMid,
-                                lineHeight = 16.sp
-                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Surface(
+                                color = trendColor.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.5.dp, trendColor.copy(alpha = 0.5f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Option Candidate: ${currentReading.recommendedOption}",
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = TextHigh
+                                )
+                            }
                         }
                     }
                 }
 
-                // ── 11 FORMULAS DETAIL GRID ──
                 item {
                     Text(
-                        text = "🔬 The 11 Open-Interest Formulas (Part Appendix A)",
+                        text = "🔬 The 11 Open-Interest Formulas (Live Sync)",
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
                         color = NeonCyan
@@ -353,19 +464,18 @@ fun OiTrendAndSetupsScreen() {
                         border = BorderStroke(0.5.dp, BorderClr)
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            FormulaRow("F1/F2 Futures Price & OI Chg", "+${currentReading.futurePriceChg}% Price / +${currentReading.futureOiChg}% OI")
-                            FormulaRow("F3 Build-Up Classification", currentReading.buildupClass)
-                            FormulaRow("F4 Put-Call Ratio (PCR)", "${currentReading.pcr} (${if (currentReading.pcr >= 1.1) "+1 Bullish" else "0"})")
-                            FormulaRow("F5 Fresh Position Ratio (dPCR)", "${currentReading.freshPosRatio}")
-                            FormulaRow("F6 Writer Bias (Near the money)", "+${currentReading.writerBias} (+1 Put writing below)")
-                            FormulaRow("F7 Call Wall (Kc) & Put Wall (Kp)", "Call: ${"%,.0f".format(currentReading.callWall)} / Put: ${"%,.0f".format(currentReading.putWall)}")
-                            FormulaRow("F8 Max Pain Strike (K*)", "₹${"%,.0f".format(currentReading.maxPain)}")
-                            FormulaRow("F10 Expected Move (ATM Straddle)", "₹${currentReading.expectedMove} (${String.format("%.2f", currentReading.expectedMove / currentReading.spot * 100)}%)")
+                            FormulaRow("F1/F2 Price & OI Chg", "${String.format(Locale.US, "%+.2f", currentReading.futurePriceChg)}% Price / ${String.format(Locale.US, "%+.2f", currentReading.futureOiChg)}% OI")
+                            FormulaRow("F3 Build-Up Class", currentReading.buildupClass)
+                            FormulaRow("F4 Put-Call Ratio (PCR)", "${currentReading.pcr} (${if (currentReading.pcr >= 1.1) "+1 Bullish" else if (currentReading.pcr <= 0.9) "-1 Bearish" else "0 Neutral"})")
+                            FormulaRow("F5 Fresh Position (dPCR)", "${String.format(Locale.US, "%+.2f", currentReading.freshPosRatio)}")
+                            FormulaRow("F6 Writer Bias", "${String.format(Locale.US, "%+.2f", currentReading.writerBias)} (${if (currentReading.writerBias >= 0.15) "Put Writing" else if (currentReading.writerBias <= -0.15) "Call Writing" else "Balanced"})")
+                            FormulaRow("F7 Call & Put Wall", "Call: ${"%,.0f".format(currentReading.callWall)} / Put: ${"%,.0f".format(currentReading.putWall)}")
+                            FormulaRow("F8 Max Pain Strike", "₹${"%,.0f".format(currentReading.maxPain)}")
+                            FormulaRow("F10 Expected Move (ATM)", "±₹${currentReading.expectedMove} (${String.format(Locale.US, "%.2f", if (currentReading.spot > 0) currentReading.expectedMove / currentReading.spot * 100 else 0.0)}%)")
                         }
                     }
                 }
             } else {
-                // ── OPTION SETUPS CATALOG (Part A4/A5/C4) ──
                 item {
                     Text(
                         text = "🎯 Tested Option Setups (Expiry Condors, Hero-Zero, Biases)",
@@ -388,14 +498,13 @@ fun OiTrendAndSetupsScreen() {
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = "${setup.code}: ${setup.name}",
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp,
-                                        color = TextHigh
-                                    )
-                                }
+                                Text(
+                                    text = "${setup.code}: ${setup.name}",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    color = TextHigh,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 Surface(
                                     color = if (setup.mode == "LIVE") GreenUp.copy(0.15f) else NeonGold.copy(0.15f),
                                     shape = RoundedCornerShape(4.dp)

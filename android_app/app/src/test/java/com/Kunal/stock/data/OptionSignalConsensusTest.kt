@@ -136,6 +136,33 @@ class OptionSignalConsensusTest {
         assertTrue(consensus.evidence.any { it.contains("15m unavailable") })
     }
 
+    @Test
+    fun buildsWatchCeOrPeRecommendationAndTrendReadWhenMarketIsClosedOrStale() {
+        val now = System.currentTimeMillis()
+        val sessionTime = now - 4 * 60 * 60 * 1000L
+        val data = marketData(sessionTime, fallingPrices(), bearishChain()).copy(
+            spotPrice = 25_300.0,
+            pcrOi = 0.78,
+            oiDirectionalRead = "Call writing (Bearish)",
+            oiBuildupOverall = "Leaning Bearish"
+        )
+
+        val consensus = OptionSignalConsensus.evaluate(data, false, false, now)
+        val liveSignal = OptionSignalConsensus.buildLiveSignal(data, consensus)
+        val watchSignal = OptionSignalConsensus.buildWatchSignal(data, consensus)
+
+        assertFalse(consensus.tradeEligible)
+        assertEquals("WAIT", liveSignal.action)
+        assertEquals("BEARISH", consensus.rawDirection)
+        assertTrue(consensus.rawTrendLabel.contains("BEARISH"))
+        assertEquals("WATCH PUT", watchSignal.action)
+        assertEquals("PE", watchSignal.optionType)
+        assertEquals(25_300.0, watchSignal.strike, 0.0)
+        assertEquals(120.0, watchSignal.estimatedPremium, 0.0)
+        assertTrue(watchSignal.targetPremium > watchSignal.estimatedPremium)
+        assertTrue(watchSignal.stopLossPremium < watchSignal.estimatedPremium)
+    }
+
     private fun marketData(
         now: Long,
         prices: List<Double>,

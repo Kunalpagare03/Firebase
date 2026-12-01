@@ -30,11 +30,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.Kunal.stock.data.*
 import com.Kunal.stock.ui.theme.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -48,14 +50,51 @@ fun OptionSentimentScreen(
     val uiState by viewModel.uiState.collectAsState()
     val selectedSymbol by viewModel.selectedSymbol.collectAsState()
     val scanStatus by viewModel.scanStatus.collectAsState()
-    val liveQuote by viewModel.liveQuote.collectAsState()
+    val firestoreLiveQuote by viewModel.liveQuote.collectAsState()
+    val context = LocalContext.current
     val isTriggering by viewModel.isTriggering.collectAsState()
     val isRefreshing = isTriggering || scanStatus.isScanning
     var selectedOptionTab by remember { mutableIntStateOf(0) }
     var clockTick by remember { mutableLongStateOf(0L) }
     var quoteReceivedAt by remember { mutableLongStateOf(0L) }
+    var localLiveQuote by remember(selectedSymbol) { mutableStateOf<LiveQuote?>(null) }
+    var localLinkStatus by remember(selectedSymbol) {
+        mutableStateOf("Searching for the PC quote service")
+    }
     val liveChartTicks = remember(selectedSymbol) { mutableStateListOf<com.Kunal.stock.data.ChartPoint>() }
     LaunchedEffect(Unit) { while (true) { delay(1000); clockTick++ } }
+    LaunchedEffect(selectedSymbol, context) {
+        while (true) {
+            try {
+                val localQuote = LocalPostgresSyncClient.fetchLiveQuote(context, selectedSymbol)
+                localLiveQuote = localQuote
+                localLinkStatus = if (localQuote != null) {
+                    "PC link active"
+                } else {
+                    "PC reached; waiting for $selectedSymbol"
+                }
+                delay(1000)
+            } catch (e: IOException) {
+                localLinkStatus = e.localizedMessage?.takeIf { it.isNotBlank() }?.take(120)
+                    ?: "Local PC quote link unavailable"
+                delay(10_000)
+            }
+        }
+    }
+    val localQuoteAge = localLiveQuote?.let {
+        (System.currentTimeMillis() / 1000.0 - it.tickAtEpoch).toLong().coerceAtLeast(0)
+    } ?: Long.MAX_VALUE
+    val firestoreQuoteAge = firestoreLiveQuote?.let {
+        if (it.tickAtEpoch > 0) {
+            (System.currentTimeMillis() / 1000.0 - it.tickAtEpoch).toLong().coerceAtLeast(0)
+        } else {
+            it.tickAgeSeconds + (clockTick - quoteReceivedAt).coerceAtLeast(0)
+        }
+    } ?: Long.MAX_VALUE
+    val localQuoteIsDisplayed = localLiveQuote != null &&
+        (firestoreLiveQuote?.spotPrice?.let { it.isFinite() && it > 0.0 } != true ||
+            localQuoteAge <= firestoreQuoteAge)
+    val liveQuote = if (localQuoteIsDisplayed) localLiveQuote else firestoreLiveQuote
     LaunchedEffect(liveQuote?.tickAtEpoch, liveQuote?.updatedAt) { quoteReceivedAt = clockTick }
     LaunchedEffect(liveQuote?.tickAtEpoch) {
         val quote = liveQuote
@@ -64,9 +103,8 @@ fun OptionSentimentScreen(
             while (liveChartTicks.size > 10000) liveChartTicks.removeAt(0)
         }
     }
-    // Yahoo Finance live fallback when Firestore quote is stale
-    var yahooSpot by remember { mutableStateOf(0.0) }
-    var yahooSpotUpdatedAt by remember { mutableLongStateOf(0L) }
+    var yahooSpot by remember(selectedSymbol) { mutableStateOf(0.0) }
+    var yahooSpotUpdatedAt by remember(selectedSymbol) { mutableLongStateOf(0L) }
     LaunchedEffect(selectedSymbol) {
         yahooSpot = 0.0
         yahooSpotUpdatedAt = 0L
@@ -76,10 +114,9 @@ fun OptionSentimentScreen(
                 yahooSpot = price
                 yahooSpotUpdatedAt = System.currentTimeMillis()
             }
-            delay(10_000)
+            delay(15_000)
         }
     }
-
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -302,14 +339,21 @@ fun OptionSentimentScreen(
             }
             is UiState.Success -> {
                 val quote = liveQuote
-                val quoteAge = if (quote != null && quote.tickAtEpoch > 0) {
-                    quote.tickAgeSeconds + (clockTick - quoteReceivedAt).coerceAtLeast(0)
+                val quoteAge = if (quote != null && quote.spotPrice.isFinite() && quote.spotPrice > 0.0) {
+                    if (quote.tickAtEpoch > 0) {
+                        (System.currentTimeMillis() / 1000.0 - quote.tickAtEpoch)
+                            .toLong().coerceAtLeast(0)
+                    } else {
+                        quote.tickAgeSeconds + (clockTick - quoteReceivedAt).coerceAtLeast(0)
+                    }
                 } else Long.MAX_VALUE
-                val quoteIsFresh = quote != null && quoteAge <= 45
+                val quoteIsFresh = quote != null && quoteAge <= 60
+                val angelOneSpot = quote?.spotPrice?.takeIf { it.isFinite() && it > 0.0 }
                 val yahooSpotIsFresh = yahooSpot > 0.0 &&
                     System.currentTimeMillis() - yahooSpotUpdatedAt <= 90_000L
                 val displaySpot = when {
-                    quoteIsFresh -> quote?.spotPrice ?: state.data.spotPrice
+                    quoteIsFresh -> angelOneSpot ?: state.data.spotPrice
+                    angelOneSpot != null -> angelOneSpot
                     yahooSpotIsFresh -> yahooSpot
                     else -> state.data.spotPrice
                 }
@@ -319,9 +363,11 @@ fun OptionSentimentScreen(
                         .distinctBy { it.time }.sortedBy { it.time }.takeLast(10000),
                     marketStatusStr = when {
                         quoteIsFresh -> "ANGEL ONE LIVE · ${quoteAge}s · ${quote?.updatedAt}"
-                        yahooSpotIsFresh -> "YAHOO DISPLAY ONLY · ₹${String.format("%,.2f", yahooSpot)} · Entry requires Angel One live ticks"
+                        angelOneSpot != null && yahooSpotIsFresh -> "LAST SESSION · Angel ₹${String.format("%,.2f", angelOneSpot)} · Yahoo ₹${String.format("%,.2f", yahooSpot)}"
+                        angelOneSpot != null -> "LAST SESSION · Last tick ${quoteAge}s ago · ${quote?.updatedAt}"
+                        yahooSpotIsFresh -> "YAHOO DISPLAY · ₹${String.format("%,.2f", yahooSpot)} · Live entry requires Angel One"
                         !quote?.statusMessage.isNullOrBlank() -> "LIVE FEED ISSUE · ${quote?.statusMessage}"
-                        state.data.chainUpdatedAt.isNotBlank() -> "OPTION CHAIN SPOT · Updated ${state.data.chainUpdatedAt} · Live quote unavailable"
+                        state.data.chainUpdatedAt.isNotBlank() -> "OPTION CHAIN SPOT · Updated ${state.data.chainUpdatedAt}"
                         quote == null -> "LIVE QUOTE NOT RECEIVED · Check Angel One feed"
                         else -> "STALE QUOTE · Last tick ${quoteAge}s ago · ${quote.updatedAt}"
                     },
@@ -340,21 +386,29 @@ fun OptionSentimentScreen(
                     optionChainFresh = chainIsFresh
                 )
                 val confirmedSignal = OptionSignalConsensus.buildLiveSignal(baseLiveData, consensus)
+                val watchSignal = OptionSignalConsensus.buildWatchSignal(baseLiveData, consensus)
+                val effectiveSignal = if (consensus.tradeEligible && confirmedSignal.strike > 0.0) {
+                    confirmedSignal
+                } else {
+                    watchSignal
+                }
                 val liveData = baseLiveData.copy(
-                    finalSignal = consensus.trendLabel,
-                    combinedSentimentRead = if (consensus.tradeEligible) {
-                        "Price, structure, support/resistance and option-chain flow are aligned."
-                    } else {
-                        consensus.blocker
+                    finalSignal = if (consensus.tradeEligible) consensus.trendLabel else consensus.rawTrendLabel,
+                    combinedSentimentRead = when {
+                        consensus.tradeEligible -> "Price, structure, support/resistance and option-chain flow are aligned."
+                        watchSignal.strike > 0.0 -> "${consensus.rawTrendLabel} · Setup watch: ${watchSignal.recommendedContract} (Live execution awaits full confirmation)."
+                        else -> consensus.blocker
                     },
-                    tradeAction = confirmedSignal.action,
+                    tradeAction = effectiveSignal.action,
                     tradeTrigger = if (consensus.tradeEligible) {
-                        "Conditional setup only; enter only while spot, chain and structure remain aligned."
+                        "Confirmed live setup; price, chain flow and levels are aligned."
+                    } else if (watchSignal.strike > 0.0) {
+                        "Watch trigger: ${watchSignal.action} ${watchSignal.recommendedContract} · ${consensus.blocker}"
                     } else {
                         consensus.blocker
                     },
                     tradeNote = consensus.blocker,
-                    deepDirection = when (confirmedSignal.optionType) {
+                    deepDirection = when (effectiveSignal.optionType) {
                         "CE" -> "CALL WATCH"
                         "PE" -> "PUT WATCH"
                         else -> "WAIT"
@@ -362,21 +416,36 @@ fun OptionSentimentScreen(
                     deepEntryCondition = consensus.blocker.ifBlank {
                         "Reconfirm the live underlying and option-chain evidence before entry."
                     },
-                    deepTargetSpot = confirmedSignal.targetSpot,
-                    deepInvalidationSpot = confirmedSignal.stopLossSpot,
-                    candidateContract = confirmedSignal.recommendedContract
-                        .takeIf { confirmedSignal.action != "WAIT" } ?: "WAIT",
-                    candidatePremium = confirmedSignal.estimatedPremium,
+                    deepTargetSpot = effectiveSignal.targetSpot,
+                    deepInvalidationSpot = effectiveSignal.stopLossSpot,
+                    candidateContract = effectiveSignal.recommendedContract
+                        .takeIf { effectiveSignal.strike > 0.0 } ?: "WAIT",
+                    candidatePremium = effectiveSignal.estimatedPremium,
                     analysisConfidence = when {
                         consensus.tradeEligible && consensus.evidenceStrength >= 55 -> "High"
                         consensus.tradeEligible -> "Moderate"
+                        watchSignal.strike > 0.0 && kotlin.math.abs(consensus.rawCompositeScore) >= 0.2 -> "Moderate (Watch)"
                         else -> "Low"
                     },
-                    analysisSummary = consensus.blocker.ifBlank {
-                        "Consensus uses live price momentum, chart/trendline structure, support/resistance and option-chain flow."
+                    analysisSummary = buildString {
+                        append(consensus.rawTrendLabel)
+                        if (baseLiveData.oiDirectionalRead.isNotBlank()) {
+                            append(" · OI: ${baseLiveData.oiDirectionalRead}")
+                        }
+                        if (consensus.blocker.isNotBlank()) {
+                            append(" · ${consensus.blocker}")
+                        }
                     },
                     liveTradeSignal = confirmedSignal,
+                    watchTradeSignal = watchSignal,
                     directionalConsensus = consensus
+                )
+                LiveSpotPriceStatus(
+                    quote = quote,
+                    quoteAgeSeconds = quoteAge,
+                    quoteIsFresh = quoteIsFresh,
+                    localLinkStatus = localLinkStatus,
+                    localQuoteIsDisplayed = localQuoteIsDisplayed
                 )
                 when (selectedOptionTab) {
                     1 -> OptionChainTab(liveData)
@@ -387,6 +456,68 @@ fun OptionSentimentScreen(
         }
     }
 }
+}
+
+@Composable
+private fun LiveSpotPriceStatus(
+    quote: LiveQuote?,
+    quoteAgeSeconds: Long,
+    quoteIsFresh: Boolean,
+    localLinkStatus: String,
+    localQuoteIsDisplayed: Boolean
+) {
+    val angelOneSpot = quote?.spotPrice?.takeIf { it.isFinite() && it > 0.0 }
+    val statusText = when {
+        angelOneSpot == null && !quote?.statusMessage.isNullOrBlank() -> quote?.statusMessage.orEmpty()
+        angelOneSpot == null -> "Waiting for Angel One live quote"
+        quoteIsFresh -> "LIVE · updated ${quoteAgeSeconds}s ago"
+        else -> "STALE · last tick ${quoteAgeSeconds}s ago"
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        "ANGEL ONE · ${if (angelOneSpot != null) "SPOT" else "WAITING"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        angelOneSpot?.let { String.format(Locale.US, "₹%,.2f", it) } ?: "₹ --",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Text(
+                    statusText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (quoteIsFresh) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 170.dp)
+                )
+            }
+            Text(
+                if (localQuoteIsDisplayed) "PC FEED · $localLinkStatus"
+                else "PC LINK · $localLinkStatus",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (localQuoteIsDisplayed) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
 }
 
 @Composable
@@ -410,9 +541,14 @@ private fun OptionChainTab(data: OptionSentimentData) {
         if (data.optionChain.isEmpty()) {
             Text("Waiting for a fresh option-chain snapshot. Run Option Analysis while the market is open.")
         } else {
-            val signalStrike = data.liveTradeSignal.strike
-            val isSignalCall = data.liveTradeSignal.action.contains("CALL", ignoreCase = true) || data.liveTradeSignal.optionType.equals("CE", ignoreCase = true)
-            val isSignalPut = data.liveTradeSignal.action.contains("PUT", ignoreCase = true) || data.liveTradeSignal.optionType.equals("PE", ignoreCase = true)
+            val activeOrWatchSignal = if (data.directionalConsensus.tradeEligible && data.liveTradeSignal.strike > 0.0) {
+                data.liveTradeSignal
+            } else {
+                data.watchTradeSignal
+            }
+            val signalStrike = activeOrWatchSignal.strike
+            val isSignalCall = activeOrWatchSignal.action.contains("CALL", ignoreCase = true) || activeOrWatchSignal.optionType.equals("CE", ignoreCase = true)
+            val isSignalPut = activeOrWatchSignal.action.contains("PUT", ignoreCase = true) || activeOrWatchSignal.optionType.equals("PE", ignoreCase = true)
 
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 Column {
@@ -520,8 +656,22 @@ private fun OptionDeepDiveTab(data: OptionSentimentData, quoteIsFresh: Boolean) 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), shape = RoundedCornerShape(14.dp)) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Market direction · conditional setup", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text(data.directionalConsensus.trendLabel, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold, color = directionColor)
+                Text("Market direction · trend & option setup", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(
+                    if (data.directionalConsensus.tradeEligible) data.directionalConsensus.trendLabel
+                    else data.directionalConsensus.rawTrendLabel,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = directionColor
+                )
+                if (!data.directionalConsensus.tradeEligible) {
+                    Text(
+                        "Gate status: ${data.directionalConsensus.trendLabel}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = GoldWarning
+                    )
+                }
                 if (data.directionalConsensus.earlyReversalWatch != "NONE") {
                     Text(
                         data.directionalConsensus.earlyReversalWatch,
@@ -530,9 +680,11 @@ private fun OptionDeepDiveTab(data: OptionSentimentData, quoteIsFresh: Boolean) 
                         color = GoldWarning
                     )
                 }
+                val activeScore = if (data.directionalConsensus.tradeEligible) data.directionalConsensus.compositeScore else data.directionalConsensus.rawCompositeScore
                 Text(
-                    "Composite ${String.format(Locale.US, "%+.2f", data.directionalConsensus.compositeScore)} · " +
-                        "${data.directionalConsensus.evidenceStrength}/100 evidence alignment (not a probability)",
+                    "Composite ${String.format(Locale.US, "%+.2f", activeScore)} · " +
+                        "EMA: ${data.directionalConsensus.emaRead} · " +
+                        "RSI: ${data.directionalConsensus.rsiValue?.let { String.format(Locale.US, "%.1f", it) } ?: data.rsi}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -544,20 +696,25 @@ private fun OptionDeepDiveTab(data: OptionSentimentData, quoteIsFresh: Boolean) 
                         color = if (data.directionalConsensus.tradeEligible) MaterialTheme.colorScheme.onSurfaceVariant else GoldWarning
                     )
                 }
-                if (data.directionalConsensus.tradeEligible && data.candidateContract != "WAIT" && data.candidatePremium > 0) {
-                    Text("ATM candidate: ${data.candidateContract} · ₹${String.format("%.2f", data.candidatePremium)}", fontWeight = FontWeight.Bold)
+                if (data.candidateContract != "WAIT" && data.candidatePremium > 0) {
+                    val labelPrefix = if (data.directionalConsensus.tradeEligible) "Confirmed setup" else "Watch candidate"
+                    Text(
+                        "$labelPrefix: ${data.candidateContract} · ₹${String.format("%.2f", data.candidatePremium)}",
+                        fontWeight = FontWeight.Bold,
+                        color = directionColor
+                    )
                 } else {
                     Text("Entry: WAIT · no confirmed live option setup", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = GoldWarning)
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     Text(
-                        if (data.directionalConsensus.tradeEligible && data.deepTargetSpot > 0) "Target ₹${String.format("%.0f", data.deepTargetSpot)}" else "Target: WAIT",
-                        color = if (data.directionalConsensus.tradeEligible && data.deepTargetSpot > 0) BullishGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                        if (data.deepTargetSpot > 0) "Target ₹${String.format("%.0f", data.deepTargetSpot)}" else "Target: WAIT",
+                        color = if (data.deepTargetSpot > 0) BullishGreen else MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.labelMedium
                     )
                     Text(
-                        if (data.directionalConsensus.tradeEligible && data.deepInvalidationSpot > 0) "Invalidation ₹${String.format("%.0f", data.deepInvalidationSpot)}" else "Stop / invalidation: WAIT",
-                        color = if (data.directionalConsensus.tradeEligible && data.deepInvalidationSpot > 0) BearishRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                        if (data.deepInvalidationSpot > 0) "Invalidation ₹${String.format("%.0f", data.deepInvalidationSpot)}" else "Stop / invalidation: WAIT",
+                        color = if (data.deepInvalidationSpot > 0) BearishRed else MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.labelMedium
                     )
                 }
@@ -1035,6 +1192,60 @@ fun OptionSentimentContent(data: OptionSentimentData, spotQuoteFresh: Boolean = 
                             ?.let { String.format("%.0f", it) } ?: "—",
                         modifier = Modifier.weight(1f)
                     )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                // ── TREND DETAILS BREAKDOWN ──────────────────────────────
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(0.5.dp, signalColor.copy(alpha = 0.35f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        val c = data.directionalConsensus
+                        val ret5 = c.shortTermReturn5mPct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"
+                        val ret15 = c.shortTermReturn15mPct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"
+                        val rsiDisplay = c.rsiValue?.let { String.format(Locale.US, "%.1f", it) } ?: data.rsi
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "TREND DETAILS",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = signalColor
+                            )
+                            Text(
+                                text = "Score ${String.format(Locale.US, "%+.2f", c.rawCompositeScore)} · ${c.rawDirection}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = signalColor
+                            )
+                        }
+                        Text(
+                            text = "Price: ${c.emaRead} · 5m $ret5 · 15m $ret15 · RSI $rsiDisplay",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Structure: ${data.chartTrend} (${data.chartPattern}) · Flow: ${data.oiDirectionalRead.ifBlank { data.oiBuildupOverall.ifBlank { "Neutral" } }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val supText = data.supportZones.firstOrNull()?.takeIf { it > 0 }?.let { "₹${String.format("%,.0f", it)}" } ?: "--"
+                        val resText = data.resistanceZones.firstOrNull()?.takeIf { it > 0 }?.let { "₹${String.format("%,.0f", it)}" } ?: "--"
+                        Text(
+                            text = "Put Support: $supText  ·  Call Resistance: $resText",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
             }
         }
@@ -2503,13 +2714,26 @@ internal fun parseOptionChainUpdatedAt(value: String): Long? {
     return timestamp.time.takeIf { position.index == value.length }
 }
 
+internal fun parseOptionExpiryDate(value: String): java.util.Date? {
+    val clean = value.trim()
+    if (clean.isBlank()) return null
+    val india = TimeZone.getTimeZone("Asia/Kolkata")
+    val patterns = listOf("yyyy-MM-dd", "dd-MMM-yyyy", "ddMMMyyyy", "dd-MM-yyyy", "dd/MM/yyyy")
+    for (pattern in patterns) {
+        val position = java.text.ParsePosition(0)
+        val parsed = SimpleDateFormat(pattern, Locale.US).apply {
+            isLenient = false
+            timeZone = india
+        }.parse(clean, position)
+        if (parsed != null && position.index == clean.length) {
+            return parsed
+        }
+    }
+    return null
+}
+
 private fun parseOptionExpiryAtClose(value: String): Long? {
-    if (value.isBlank()) return null
-    val position = java.text.ParsePosition(0)
-    val expiryDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-        isLenient = false
-        timeZone = TimeZone.getTimeZone("Asia/Kolkata")
-    }.parse(value, position)?.takeIf { position.index == value.length } ?: return null
+    val expiryDate = parseOptionExpiryDate(value) ?: return null
     return java.util.Calendar.getInstance(TimeZone.getTimeZone("Asia/Kolkata"), Locale.US).run {
         time = expiryDate
         set(java.util.Calendar.HOUR_OF_DAY, 15)
@@ -2625,32 +2849,46 @@ fun ZonePill(text: String, color: Color) {
 
 @Composable
 fun LiveTradeSignalCard(data: OptionSentimentData) {
-    val signal = data.liveTradeSignal
-    val signalIsActive = data.directionalConsensus.tradeEligible &&
-        signal.recommendedContract.isNotBlank() &&
-        signal.recommendedContract != "NO ACTIVE SIGNAL" &&
-        signal.action != "WAIT" &&
-        signal.strike > 0.0 &&
-        signal.estimatedPremium > 0.0
-    val isBuyCall = signalIsActive && signal.action == "BUY CALL" && signal.optionType == "CE"
-    val isBuyPut = signalIsActive && signal.action == "BUY PUT" && signal.optionType == "PE"
+    val liveSignal = data.liveTradeSignal
+    val liveSignalIsActive = data.directionalConsensus.tradeEligible &&
+        liveSignal.recommendedContract.isNotBlank() &&
+        liveSignal.recommendedContract != "NO ACTIVE SIGNAL" &&
+        liveSignal.action != "WAIT" &&
+        liveSignal.strike > 0.0 &&
+        liveSignal.estimatedPremium > 0.0
+
+    val watchSignal = data.watchTradeSignal
+    val hasWatchCandidate = !liveSignalIsActive &&
+        watchSignal.strike > 0.0 &&
+        watchSignal.recommendedContract.isNotBlank() &&
+        watchSignal.recommendedContract != "NO ACTIVE SIGNAL" &&
+        watchSignal.estimatedPremium > 0.0
+
+    val signal = if (liveSignalIsActive) liveSignal else if (hasWatchCandidate) watchSignal else liveSignal
+    val hasDisplaySignal = liveSignalIsActive || hasWatchCandidate
+    val isCallSide = hasDisplaySignal && (signal.optionType == "CE" || signal.action.contains("CALL", ignoreCase = true))
+    val isPutSide = hasDisplaySignal && (signal.optionType == "PE" || signal.action.contains("PUT", ignoreCase = true))
+    val isBuyCall = liveSignalIsActive && isCallSide
+    val isBuyPut = liveSignalIsActive && isPutSide
     val isActionable = isBuyCall || isBuyPut
 
     val badgeColor = when {
         isBuyCall -> BullishGreen
         isBuyPut -> BearishRed
+        hasWatchCandidate && isCallSide -> BullishGreen
+        hasWatchCandidate && isPutSide -> BearishRed
         else -> ElectricBlue
     }
 
     val containerBg = when {
-        isBuyCall -> BullishGreenContainer.copy(alpha = 0.5f)
-        isBuyPut -> BearishRedContainer.copy(alpha = 0.5f)
+        isCallSide && hasDisplaySignal -> BullishGreenContainer.copy(alpha = if (isActionable) 0.5f else 0.3f)
+        isPutSide && hasDisplaySignal -> BearishRedContainer.copy(alpha = if (isActionable) 0.5f else 0.3f)
         else -> MaterialTheme.colorScheme.surfaceVariant
     }
 
     // --- REAL-TIME OPTION CHAIN SYNC ENGINE ---
     val allChainStrikes = data.optionChain
-    val resolvedStrike = signal.strike.takeIf { isActionable } ?: 0.0
+    val resolvedStrike = signal.strike.takeIf { hasDisplaySignal } ?: 0.0
 
     // Find the exact matching strike row in Option Chain
     val matchedChainRow = if (resolvedStrike > 0 && allChainStrikes.isNotEmpty()) {
@@ -2659,16 +2897,16 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
 
     // Exact Live LTP from the Option Chain
     val liveChainLtp = when {
-        isBuyCall -> matchedChainRow?.callLtp ?: 0.0
-        isBuyPut -> matchedChainRow?.putLtp ?: 0.0
+        isCallSide && hasDisplaySignal -> matchedChainRow?.callLtp ?: 0.0
+        isPutSide && hasDisplaySignal -> matchedChainRow?.putLtp ?: 0.0
         else -> 0.0
     }
 
-    val isLiveChainSynced = isActionable && liveChainLtp > 0.0
+    val isLiveChainSynced = hasDisplaySignal && (liveChainLtp > 0.0 || signal.estimatedPremium > 0.0)
 
-    val estEntryPremium = liveChainLtp.takeIf { isLiveChainSynced } ?: 0.0
+    val estEntryPremium = if (liveChainLtp > 0.0) liveChainLtp else signal.estimatedPremium.takeIf { hasDisplaySignal } ?: 0.0
 
-    val contractType = if (isBuyCall) "CE" else if (isBuyPut) "PE" else ""
+    val contractType = if (isCallSide) "CE" else if (isPutSide) "PE" else ""
     val strikeDisplay = if (matchedChainRow != null) {
         val s = matchedChainRow.strike
         if (s % 1.0 == 0.0) "${s.toLong()}" else String.format("%.1f", s)
@@ -2677,22 +2915,22 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
     } else ""
 
     val displayContract = when {
-        isActionable && strikeDisplay.isNotBlank() && contractType.isNotBlank() -> "${data.symbol} $strikeDisplay $contractType"
+        hasDisplaySignal && strikeDisplay.isNotBlank() && contractType.isNotBlank() -> "${data.symbol} $strikeDisplay $contractType"
         else -> "WAIT · NO CONFIRMED CONTRACT"
     }
 
-    val targetPrem = signal.targetPremium.takeIf { isActionable } ?: 0.0
-    val target2Prem = if (isActionable && targetPrem > estEntryPremium) {
+    val targetPrem = signal.targetPremium.takeIf { hasDisplaySignal } ?: 0.0
+    val target2Prem = if (hasDisplaySignal && targetPrem > estEntryPremium) {
         estEntryPremium + (targetPrem - estEntryPremium) * 1.5
     } else 0.0
-    val slPrem = signal.stopLossPremium.takeIf { isActionable } ?: 0.0
+    val slPrem = signal.stopLossPremium.takeIf { hasDisplaySignal } ?: 0.0
 
     // Live Strike Metrics from Option Chain
-    val liveOi = if (isBuyCall) matchedChainRow?.callOi ?: 0L else matchedChainRow?.putOi ?: 0L
-    val liveOiChange = if (isBuyCall) matchedChainRow?.callOiChange ?: 0L else matchedChainRow?.putOiChange ?: 0L
-    val liveVolume = if (isBuyCall) matchedChainRow?.callVolume ?: 0L else matchedChainRow?.putVolume ?: 0L
-    val liveIv = if (isBuyCall) matchedChainRow?.callIv ?: 0.0 else matchedChainRow?.putIv ?: 0.0
-    val liveBuild = if (isBuyCall) matchedChainRow?.callBuild.orEmpty() else matchedChainRow?.putBuild.orEmpty()
+    val liveOi = if (isCallSide) matchedChainRow?.callOi ?: 0L else matchedChainRow?.putOi ?: 0L
+    val liveOiChange = if (isCallSide) matchedChainRow?.callOiChange ?: 0L else matchedChainRow?.putOiChange ?: 0L
+    val liveVolume = if (isCallSide) matchedChainRow?.callVolume ?: 0L else matchedChainRow?.putVolume ?: 0L
+    val liveIv = if (isCallSide) matchedChainRow?.callIv ?: 0.0 else matchedChainRow?.putIv ?: 0.0
+    val liveBuild = if (isCallSide) matchedChainRow?.callBuild.orEmpty() else matchedChainRow?.putBuild.orEmpty()
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -2716,7 +2954,7 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "CONSENSUS-GATED LIVE SETUP",
+                        text = if (isActionable) "LIVE CONFIRMED SETUP" else if (hasWatchCandidate) "OPTION SETUP RECOMMENDATION" else "CONSENSUS-GATED SETUP",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
                         color = badgeColor
@@ -2726,16 +2964,16 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     // Option Chain Sync Indicator
                     Surface(
-                        color = if (isLiveChainSynced) BullishGreen.copy(alpha = 0.2f) else GoldWarning.copy(alpha = 0.2f),
+                        color = if (isActionable) BullishGreen.copy(alpha = 0.2f) else GoldWarning.copy(alpha = 0.2f),
                         shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, if (isLiveChainSynced) BullishGreen.copy(alpha = 0.7f) else GoldWarning.copy(alpha = 0.7f))
+                        border = BorderStroke(1.dp, if (isActionable) BullishGreen.copy(alpha = 0.7f) else GoldWarning.copy(alpha = 0.7f))
                     ) {
                         Text(
-                            text = if (isLiveChainSynced) "● LIVE CHAIN" else "● WAIT GATE",
+                            text = if (isActionable) "● LIVE CHAIN" else if (hasWatchCandidate) "● WATCH SETUP" else "● WAIT GATE",
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                             fontWeight = FontWeight.Bold,
                             fontSize = 10.sp,
-                            color = if (isLiveChainSynced) BullishGreen else GoldWarning
+                            color = if (isActionable) BullishGreen else GoldWarning
                         )
                     }
 
@@ -2746,7 +2984,13 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
                         border = BorderStroke(1.dp, badgeColor)
                     ) {
                         Text(
-                            text = if (isBuyCall) "BUY CE" else if (isBuyPut) "BUY PE" else "WAIT",
+                            text = when {
+                                isBuyCall -> "BUY CE"
+                                isBuyPut -> "BUY PE"
+                                hasWatchCandidate && isCallSide -> "WATCH CE"
+                                hasWatchCandidate && isPutSide -> "WATCH PE"
+                                else -> "WAIT"
+                            },
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 12.sp,
@@ -2758,7 +3002,7 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
 
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                data.directionalConsensus.trendLabel,
+                if (isActionable) data.directionalConsensus.trendLabel else data.directionalConsensus.rawTrendLabel,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.ExtraBold,
                 color = badgeColor
@@ -2771,19 +3015,16 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
                     color = GoldWarning
                 )
             }
+            val displayScore = if (isActionable) data.directionalConsensus.compositeScore else data.directionalConsensus.rawCompositeScore
+            val displayStrength = if (isActionable) data.directionalConsensus.evidenceStrength else (kotlin.math.abs(displayScore) * 100.0).toInt().coerceIn(0, 100)
             Text(
-                "Composite evidence ${String.format(Locale.US, "%+.2f", data.directionalConsensus.compositeScore)} · " +
-                    "${data.directionalConsensus.evidenceStrength}/100 alignment score (not a probability)",
+                "Composite evidence ${String.format(Locale.US, "%+.2f", displayScore)} · " +
+                    "$displayStrength/100 alignment · EMA: ${data.directionalConsensus.emaRead}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
                 "Score = 0.34×price + 0.23×structure + 0.19×S/R + 0.24×option flow",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                "Price model: ATR-normalized returns + EMA(5/13) + MACD histogram + log-price OLS slope + RSI(7)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -2798,15 +3039,11 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
                     }
                 )
             }
-            Text(
-                "Reversal = 0.32×momentum acceleration + 0.22×RSI turn + 0.18×MACD + 0.18×S/R + 0.10×chain flow",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
             data.directionalConsensus.evidence.take(4).forEach { evidence ->
                 Text("• $evidence", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (!isActionable && data.directionalConsensus.blocker.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     data.directionalConsensus.blocker,
                     style = MaterialTheme.typography.bodySmall,
@@ -2833,7 +3070,7 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
                 ) {
                     Column {
                         Text(
-                            text = "RECOMMENDED OPTION",
+                            text = if (isActionable) "CONFIRMED CONTRACT" else "RECOMMENDED WATCH OPTION",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -2845,7 +3082,7 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
                         )
                         if (strikeDisplay.isNotBlank()) {
                             Text(
-                                text = "Strike: ₹$strikeDisplay · ${if (isBuyCall) "CALL (CE)" else if (isBuyPut) "PUT (PE)" else ""}",
+                                text = "Strike: ₹$strikeDisplay · ${if (isCallSide) "CALL (CE)" else if (isPutSide) "PUT (PE)" else ""}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -2854,10 +3091,10 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
 
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
-                            text = if (isLiveChainSynced) "LIVE CHAIN LTP" else "ENTRY · WAITING",
+                            text = if (isActionable) "LIVE CHAIN LTP" else if (isLiveChainSynced) "CHAIN LTP (WATCH)" else "ENTRY · WAITING",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = if (isLiveChainSynced) BullishGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (isActionable) BullishGreen else if (isLiveChainSynced) GoldWarning else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
                             text = if (isLiveChainSynced) "₹${String.format("%.2f", estEntryPremium)}" else "WAIT",
@@ -3030,12 +3267,25 @@ fun LiveTradeSignalCard(data: OptionSentimentData) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 MetricPill("Risk : Reward", signal.riskRewardRatio.ifBlank { "N/A" })
-                MetricPill("Evidence score", if (isActionable) "${signal.confidenceScore}/100" else "WAIT")
+                MetricPill("Evidence score", if (hasDisplaySignal) "${signal.confidenceScore}/100" else "WAIT")
                 MetricPill("Spot Ref", "₹${String.format("%,.0f", if (signal.entrySpot > 0) signal.entrySpot else data.spotPrice)}")
+            }
+            val supLevel = data.supportZones.filter { it > 0 && it < data.spotPrice }.maxOrNull() ?: data.supportZones.firstOrNull()
+            val resLevel = data.resistanceZones.filter { it > data.spotPrice }.minOrNull() ?: data.resistanceZones.firstOrNull()
+            if (supLevel != null || resLevel != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    "CE Breakout Trigger: ${resLevel?.let { "Above ₹${String.format("%,.0f", it)}" } ?: "--"}  ·  PE Breakdown Trigger: ${supLevel?.let { "Below ₹${String.format("%,.0f", it)}" } ?: "--"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ElectricBlue
+                )
             }
             Text(
                 if (isActionable) {
                     "Premium target/stop use a delta-gamma approximation from the selected chain premium; IV changes, theta, slippage and expiry effects are not modeled."
+                } else if (hasWatchCandidate) {
+                    "Watch candidate uses the active/latest chain strike & LTP with delta-gamma target/stop estimates. Live entry activates when price, chain & quote freshness align."
                 } else {
                     "Entry, target and stop are intentionally withheld until fresh price/chain evidence confirms a setup. ${data.directionalConsensus.blocker}"
                 },
@@ -3985,8 +4235,13 @@ internal fun evaluateHeroZeroReview(
 
     val india = java.util.TimeZone.getTimeZone("Asia/Kolkata")
     val now = java.util.Calendar.getInstance(india).apply { timeInMillis = nowMillis }
-    val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = india }.format(now.time)
-    if (data.chainExpiry != today) checks += "The selected option expiry is not today."
+    val expiryParsed = parseOptionExpiryDate(data.chainExpiry)
+    val sameDayExpiry = if (expiryParsed != null) {
+        val expCal = java.util.Calendar.getInstance(india).apply { time = expiryParsed }
+        expCal.get(java.util.Calendar.YEAR) == now.get(java.util.Calendar.YEAR) &&
+            expCal.get(java.util.Calendar.DAY_OF_YEAR) == now.get(java.util.Calendar.DAY_OF_YEAR)
+    } else false
+    if (!sameDayExpiry) checks += "The selected option expiry is not today."
     val hhmm = now.get(java.util.Calendar.HOUR_OF_DAY) * 100 + now.get(java.util.Calendar.MINUTE)
     if (hhmm !in 1315..1400) checks += "Outside the configured 13:15-14:00 review window."
 

@@ -317,7 +317,7 @@ fun MainScreen(userEmail: String, onLogout: () -> Unit) {
         ) {
             composable("options")     { OptionSentimentScreen(optionViewModel) }
             composable("calm_radar")  { CalmAndGhostRadarScreen() }
-            composable("oi_setups")   { OiTrendAndSetupsScreen() }
+            composable("oi_setups")   { OiTrendAndSetupsScreen(optionViewModel) }
             composable("capital")     { CapitalLadderAndRiskScreen() }
         }
     }

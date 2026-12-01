@@ -47,10 +47,13 @@ internal object LiveSetupCheck {
         val chainAgeMillis = chainTimestamp?.let { nowMillis - it }
         val chainFresh = chainAgeMillis != null && chainAgeMillis in 0..360_000L
         val india = TimeZone.getTimeZone("Asia/Kolkata")
-        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
-            .apply { timeZone = india }
-            .format(java.util.Date(nowMillis))
-        val currentExpiryDay = source.chainExpiry == today
+        val nowCal = Calendar.getInstance(india).apply { timeInMillis = nowMillis }
+        val parsedExp = parseOptionExpiryDate(source.chainExpiry)
+        val currentExpiryDay = if (parsedExp != null) {
+            val expCal = Calendar.getInstance(india).apply { time = parsedExp }
+            expCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
+                expCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
+        } else false
         val liveData = source.copy(
             spotPrice = quote?.spotPrice?.takeIf { it.isFinite() && it > 0.0 } ?: source.spotPrice,
             spotHistory = (source.spotHistory + (quote?.spotHistory ?: emptyList()))

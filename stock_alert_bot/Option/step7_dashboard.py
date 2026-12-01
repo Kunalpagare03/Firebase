@@ -43,21 +43,34 @@ def build_dashboard(df_prev, df_curr, spot_curr):
         axis=1,
     )
 
+    near_band = max(float(spot_curr or 0.0) * 0.03, 150.0)
+    near_strikes = top_strikes[
+        (top_strikes["strike"] - float(spot_curr or 0.0)).abs() <= near_band
+    ] if spot_curr and float(spot_curr) > 0 else top_strikes
+    if near_strikes.empty:
+        near_strikes = top_strikes
+
     top_strikes = top_strikes.nlargest(5, "total_oi")
 
-    put_change = int(top_strikes["window_put_oi_change"].sum())
-    call_change = int(top_strikes["window_call_oi_change"].sum())
+    put_change = int(near_strikes["window_put_oi_change"].sum())
+    call_change = int(near_strikes["window_call_oi_change"].sum())
 
     oi_dir = "Call and put OI balanced"
-    if put_change > call_change * 1.2: oi_dir = "Put writing (Bullish)"
-    elif call_change > put_change * 1.2: oi_dir = "Call writing (Bearish)"
+    if put_change > call_change * 1.15: oi_dir = "Put writing (Bullish)"
+    elif call_change > put_change * 1.15: oi_dir = "Call writing (Bearish)"
+    elif (put_change - call_change) > 0 and pcr["pcr_oi"] and pcr["pcr_oi"] >= 1.05: oi_dir = "Put writing (Bullish)"
+    elif (call_change - put_change) > 0 and pcr["pcr_oi"] and pcr["pcr_oi"] <= 0.95: oi_dir = "Call writing (Bearish)"
 
     score = 0
-    if pcr["pcr_oi"] and pcr["pcr_oi"] > 1.1: score += 2
-    elif pcr["pcr_oi"] and pcr["pcr_oi"] < 0.9: score -= 2
+    if pcr["pcr_oi"] and pcr["pcr_oi"] >= 1.1: score += 2
+    elif pcr["pcr_oi"] and pcr["pcr_oi"] <= 0.9: score -= 2
+    if pcr["pcr_volume"] and pcr["pcr_volume"] >= 1.1: score += 1
+    elif pcr["pcr_volume"] and pcr["pcr_volume"] <= 0.9: score -= 1
 
-    if buildup_summary["overall_read"] == "Leaning Bullish": score += 3
-    elif buildup_summary["overall_read"] == "Leaning Bearish": score -= 3
+    if buildup_summary["overall_read"] == "Leaning Bullish": score += 2
+    elif buildup_summary["overall_read"] == "Leaning Bearish": score -= 2
+    if "Bullish" in oi_dir: score += 1
+    elif "Bearish" in oi_dir: score -= 1
 
     final_signal = "Bullish" if score > 0 else "Bearish" if score < 0 else "Neutral"
 

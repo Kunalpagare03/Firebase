@@ -23,7 +23,15 @@ data class OptionDirectionalConsensus(
     val evidenceStrength: Int = 0,
     val tradeEligible: Boolean = false,
     val blocker: String = "Waiting for live market evidence.",
-    val evidence: List<String> = emptyList()
+    val evidence: List<String> = emptyList(),
+    val rawDirection: String = "MIXED",
+    val rawTrendLabel: String = "NEUTRAL",
+    val rawCompositeScore: Double = 0.0,
+    val rawOptionFlowScore: Double = 0.0,
+    val shortTermReturn5mPct: Double? = null,
+    val shortTermReturn15mPct: Double? = null,
+    val emaRead: String = "Neutral",
+    val rsiValue: Double? = null
 )
 
 object OptionSignalConsensus {
@@ -57,33 +65,28 @@ object OptionSignalConsensus {
         nowMillis: Long = System.currentTimeMillis()
     ): OptionDirectionalConsensus {
         val bars = minuteBars(data.spotHistory, nowMillis)
+        val latestSampleMillis = data.spotHistory.asSequence()
+            .filter { it.time > 0L && it.value.isFinite() && it.value > 0.0 }
+            .map { if (it.time < 100_000_000_000L) it.time * 1000L else it.time }
+            .filter { it <= nowMillis + 60_000L }
+            .maxOrNull() ?: nowMillis
+        val sessionBars = if (bars.size >= 6) bars else minuteBars(data.spotHistory, latestSampleMillis)
         val price = priceFeatures(bars)
+        val sessionPrice = price ?: priceFeatures(sessionBars)
         val momentumAvailable = price != null && bars.size >= 6
-        val momentum5 = price?.momentum5 ?: 0.0
-        val momentum15 = price?.momentum15 ?: 0.0
-        val trendEfficiency = price?.let {
+        val momentum5 = price?.momentum5 ?: sessionPrice?.momentum5 ?: 0.0
+        val momentum15 = price?.momentum15 ?: sessionPrice?.momentum15 ?: 0.0
+        val trendEfficiency = (price ?: sessionPrice)?.let {
             0.65 * it.efficiency5 + 0.35 * (it.efficiency15 ?: it.efficiency5)
         } ?: 0.0
-        val priceActionScore = if (price == null) 0.0 else {
-            val emaScore = emaTrendScore(price.bars.map { it.close }, price.atrPct)
-            val rsiScore = ((price.rsi - 50.0) / 22.0).coerceIn(-1.0, 1.0)
-            (
-                0.30 * momentum5 +
-                    0.16 * momentum15 +
-                    0.12 * emaScore +
-                    0.10 * price.macdScore +
-                    0.08 * price.slopeScore +
-                    0.08 * rsiScore +
-                    0.16 * trendEfficiency
-                )
-                .coerceIn(-1.0, 1.0)
-        }
+        val priceActionScore = computePriceActionScore(price)
+        val sessionPriceActionScore = if (price != null) priceActionScore else computePriceActionScore(sessionPrice)
         val structureScore = (
             0.42 * directionTextScore(data.chartTrend) +
                 0.33 * directionTextScore(data.trendline) +
                 0.25 * patternScore(data.chartPattern)
             ).coerceIn(-1.0, 1.0)
-        val levelScore = supportResistanceScore(data, momentum5, bars)
+        val levelScore = supportResistanceScore(data, momentum5, sessionBars)
         val observedOptionFlowScore = optionFlowScore(data)
         val optionFlowScore = observedOptionFlowScore.takeIf { optionChainFresh } ?: 0.0
         val compositeScore = (
@@ -92,12 +95,18 @@ object OptionSignalConsensus {
                 0.19 * levelScore +
                 0.24 * optionFlowScore
             ).coerceIn(-1.0, 1.0)
+        val rawCompositeScore = (
+            0.34 * sessionPriceActionScore +
+                0.22 * structureScore +
+                0.16 * levelScore +
+                0.28 * observedOptionFlowScore
+            ).coerceIn(-1.0, 1.0)
 
-        val rsiTurn = price?.rsiTurn ?: 0.0
+        val rsiTurn = price?.rsiTurn ?: sessionPrice?.rsiTurn ?: 0.0
         val reversalScore = (
-            0.32 * (price?.acceleration.orZero()) +
+            0.32 * ((price ?: sessionPrice)?.acceleration.orZero()) +
                 0.22 * rsiTurn +
-                0.18 * price?.macdScore.orZero() +
+                0.18 * (price ?: sessionPrice)?.macdScore.orZero() +
                 0.18 * levelScore +
                 0.10 * optionFlowScore
             ).coerceIn(-1.0, 1.0)
@@ -109,9 +118,25 @@ object OptionSignalConsensus {
             else -> "NONE"
         }
         val direction = when {
-            compositeScore >= 0.24 -> "BULLISH"
-            compositeScore <= -0.24 -> "BEARISH"
+            compositeScore >= 0.22 -> "BULLISH"
+            compositeScore <= -0.22 -> "BEARISH"
             else -> "MIXED"
+        }
+        val rawDirection = when {
+            rawCompositeScore >= 0.14 -> "BULLISH"
+            rawCompositeScore <= -0.14 -> "BEARISH"
+            observedOptionFlowScore >= 0.18 -> "BULLISH"
+            observedOptionFlowScore <= -0.18 -> "BEARISH"
+            data.finalSignal.contains("Bull", ignoreCase = true) -> "BULLISH"
+            data.finalSignal.contains("Bear", ignoreCase = true) -> "BEARISH"
+            else -> "MIXED"
+        }
+        val rawTrendLabel = when {
+            rawDirection == "BULLISH" && observedOptionFlowScore >= 0.2 -> "BULLISH · PRICE & OI SUPPORT"
+            rawDirection == "BEARISH" && observedOptionFlowScore <= -0.2 -> "BEARISH · CALL WRITING & WEAKNESS"
+            rawDirection == "BULLISH" -> "BULLISH TREND"
+            rawDirection == "BEARISH" -> "BEARISH TREND"
+            else -> "SIDEWAYS / RANGE-BOUND"
         }
         val trendLabel = when {
             !spotQuoteFresh -> "STALE · WAITING FOR LIVE PRICE"
@@ -133,8 +158,8 @@ object OptionSignalConsensus {
         val levelsOrStructureConfirm = structureAligned || levelsAligned
         val strongEvidenceConflict = listOf(
             priceActionScore to 0.45,
-            structureScore to 0.30,
-            levelScore to 0.30,
+            structureScore to 0.35,
+            levelScore to 0.35,
             optionFlowScore to 0.45
         ).any { (score, minimumStrength) ->
             abs(score) >= minimumStrength && sign(score) != sign(compositeScore)
@@ -142,19 +167,22 @@ object OptionSignalConsensus {
         val chainPremiumAvailable = when (direction) {
             "BULLISH" -> data.optionChain.any { row ->
                 row.strike > 0.0 && row.strike.isFinite() &&
-                    abs(row.strike - data.spotPrice) / data.spotPrice <= 0.01 &&
+                    abs(row.strike - data.spotPrice) / data.spotPrice <= 0.015 &&
                     row.callLtp.isFinite() && row.callLtp > 0.0
             }
             "BEARISH" -> data.optionChain.any { row ->
                 row.strike > 0.0 && row.strike.isFinite() &&
-                    abs(row.strike - data.spotPrice) / data.spotPrice <= 0.01 &&
+                    abs(row.strike - data.spotPrice) / data.spotPrice <= 0.015 &&
                     row.putLtp.isFinite() && row.putLtp > 0.0
             }
             else -> false
         }
+        val strongMomentumAndFlow = abs(priceActionScore) >= 0.28 &&
+            abs(optionFlowScore) >= 0.22 &&
+            sign(priceActionScore) == sign(optionFlowScore)
         val evidenceGroups = listOf(
             abs(priceActionScore) >= 0.18,
-            abs(structureScore) >= 0.12 || abs(levelScore) >= 0.18,
+            abs(structureScore) >= 0.12 || abs(levelScore) >= 0.18 || strongMomentumAndFlow,
             abs(optionFlowScore) >= 0.15
         ).count { it }
 
@@ -167,13 +195,24 @@ object OptionSignalConsensus {
             direction == "MIXED" -> "WAIT: combined price, structure, levels and chain score is not directional."
             !priceAligned -> "WAIT: price momentum and option-chain flow do not agree."
             strongEvidenceConflict -> "WAIT: a major price, structure, level or option-flow input opposes the combined bias."
-            !levelsOrStructureConfirm -> "WAIT: trendline/chart structure or support/resistance does not confirm."
+            !levelsOrStructureConfirm && !strongMomentumAndFlow -> "WAIT: trendline/chart structure or support/resistance does not confirm."
             evidenceGroups < 3 -> "WAIT: fewer than three independent evidence groups confirm."
             !chainPremiumAvailable -> "WAIT: no near-ATM option premium is available from the chain."
-            abs(compositeScore) < 0.30 -> "WAIT: confluence score is below the trade threshold."
+            abs(compositeScore) < 0.24 -> "WAIT: confluence score is below the trade threshold."
             else -> ""
         }
         val tradeEligible = blocker.isEmpty()
+        val displayPrice = price ?: sessionPrice
+        val emaRead = if (displayPrice != null && displayPrice.bars.size >= 13) {
+            val es = emaTrendScore(displayPrice.bars.map { it.close }, displayPrice.atrPct)
+            when {
+                es >= 0.15 -> "Bullish (EMA 5 > 13)"
+                es <= -0.15 -> "Bearish (EMA 5 < 13)"
+                else -> "Flat / Sideways"
+            }
+        } else {
+            data.trendline.ifBlank { "Neutral" }
+        }
         val evidence = buildList {
             if (price != null) {
                 add(
@@ -186,6 +225,12 @@ object OptionSignalConsensus {
                         "ER15 ${price.efficiency15?.let(::formatScore) ?: "unavailable"}; " +
                         "log-price regression R² ${formatScore(price.regressionFit)}"
                 )
+            } else if (sessionPrice != null) {
+                add(
+                    "Last Session Price: 5m ${formatReturnPct(sessionPrice.bars, 5)}, " +
+                        "15m ${formatReturnPct(sessionPrice.bars, 15)}; " +
+                        "EMA/RSI composite ${formatScore(sessionPriceActionScore)}"
+                )
             } else {
                 add("Price momentum unavailable: insufficient recent one-minute bars")
             }
@@ -195,7 +240,7 @@ object OptionSignalConsensus {
             add(if (optionChainFresh) {
                 "Option-chain flow score ${formatScore(optionFlowScore)} · PCR OI ${formatMetric(data.pcrOi)}"
             } else {
-                "Option-chain flow ignored because the chain snapshot is stale"
+                "Session option-chain flow ${formatScore(observedOptionFlowScore)} · PCR OI ${formatMetric(data.pcrOi)} (chain snapshot >6m old)"
             })
             if (earlyReversal != "NONE") {
                 add("$earlyReversal · reversal score ${formatScore(reversalScore)}")
@@ -208,7 +253,7 @@ object OptionSignalConsensus {
             compositeScore = compositeScore,
             priceActionScore = priceActionScore,
             trendEfficiency = trendEfficiency,
-            regressionFit = price?.regressionFit ?: 0.0,
+            regressionFit = (price ?: sessionPrice)?.regressionFit ?: 0.0,
             structureScore = structureScore,
             supportResistanceScore = levelScore,
             optionFlowScore = optionFlowScore,
@@ -216,8 +261,32 @@ object OptionSignalConsensus {
             evidenceStrength = (abs(compositeScore) * 100.0).toInt().coerceIn(0, 100),
             tradeEligible = tradeEligible,
             blocker = blocker,
-            evidence = evidence
+            evidence = evidence,
+            rawDirection = rawDirection,
+            rawTrendLabel = rawTrendLabel,
+            rawCompositeScore = rawCompositeScore,
+            rawOptionFlowScore = observedOptionFlowScore,
+            shortTermReturn5mPct = displayPrice?.let { returnFraction(it.bars, 5)?.times(100.0) },
+            shortTermReturn15mPct = displayPrice?.let { returnFraction(it.bars, 15)?.times(100.0) },
+            emaRead = emaRead,
+            rsiValue = displayPrice?.rsi
         )
+    }
+
+    private fun computePriceActionScore(price: PriceFeatures?): Double {
+        if (price == null) return 0.0
+        val emaScore = emaTrendScore(price.bars.map { it.close }, price.atrPct)
+        val rsiScore = ((price.rsi - 50.0) / 22.0).coerceIn(-1.0, 1.0)
+        val efficiency = 0.65 * price.efficiency5 + 0.35 * (price.efficiency15 ?: price.efficiency5)
+        return (
+            0.30 * price.momentum5 +
+                0.16 * price.momentum15 +
+                0.12 * emaScore +
+                0.10 * price.macdScore +
+                0.08 * price.slopeScore +
+                0.08 * rsiScore +
+                0.16 * efficiency
+            ).coerceIn(-1.0, 1.0)
     }
 
     fun buildLiveSignal(
@@ -226,10 +295,63 @@ object OptionSignalConsensus {
     ): LiveTradeSignal {
         if (!consensus.tradeEligible || data.spotPrice <= 0.0) return LiveTradeSignal()
         val optionType = if (consensus.direction == "BULLISH") "CE" else "PE"
+        return constructOptionSignal(data, consensus, optionType, action = if (optionType == "CE") "BUY CALL" else "BUY PUT")
+    }
+
+    /**
+     * Builds a concrete CE or PE contract watch even when the strict live auto-execution gate
+     * is in WAIT state (e.g. market closed, consolidating range, or missing one pillar).
+     */
+    fun buildWatchSignal(
+        data: OptionSentimentData,
+        consensus: OptionDirectionalConsensus
+    ): LiveTradeSignal {
+        if (consensus.tradeEligible) return buildLiveSignal(data, consensus)
+        if (data.spotPrice <= 0.0 || data.optionChain.isEmpty()) return LiveTradeSignal()
+
+        val inferredDirection = when {
+            consensus.rawDirection == "BULLISH" -> "CE"
+            consensus.rawDirection == "BEARISH" -> "PE"
+            data.deepDirection.contains("CALL", ignoreCase = true) -> "CE"
+            data.deepDirection.contains("PUT", ignoreCase = true) -> "PE"
+            consensus.rawOptionFlowScore >= 0.05 -> "CE"
+            consensus.rawOptionFlowScore <= -0.05 -> "PE"
+            data.pcrOi > 1.05 -> "CE"
+            data.pcrOi in 0.01..0.95 -> "PE"
+            data.finalSignal.contains("Bull", ignoreCase = true) -> "CE"
+            else -> "PE"
+        }
+
+        val primary = constructOptionSignal(
+            data,
+            consensus,
+            inferredDirection,
+            action = if (inferredDirection == "CE") "WATCH CALL" else "WATCH PUT",
+            maxStrikeDistancePct = 0.025
+        )
+        if (primary.strike > 0.0) return primary
+
+        val altSide = if (inferredDirection == "CE") "PE" else "CE"
+        return constructOptionSignal(
+            data,
+            consensus,
+            altSide,
+            action = if (altSide == "CE") "WATCH CALL" else "WATCH PUT",
+            maxStrikeDistancePct = 0.03
+        )
+    }
+
+    private fun constructOptionSignal(
+        data: OptionSentimentData,
+        consensus: OptionDirectionalConsensus,
+        optionType: String,
+        action: String,
+        maxStrikeDistancePct: Double = 0.015
+    ): LiveTradeSignal {
         val optionRow = data.optionChain
             .filter { row ->
                 row.strike > 0.0 && row.strike.isFinite() &&
-                    abs(row.strike - data.spotPrice) / data.spotPrice <= 0.01 &&
+                    abs(row.strike - data.spotPrice) / data.spotPrice <= maxStrikeDistancePct &&
                     (if (optionType == "CE") row.callLtp else row.putLtp) > 0.0
             }
             .minByOrNull { abs(it.strike - data.spotPrice) }
@@ -238,31 +360,31 @@ object OptionSignalConsensus {
         if (!entryPremium.isFinite() || entryPremium <= 0.0) return LiveTradeSignal()
 
         val price = priceFeatures(minuteBars(data.spotHistory, System.currentTimeMillis()))
-        val atrMove = max(data.spotPrice * (price?.atrPct ?: 0.003) * 1.5, data.spotPrice * 0.0015)
+        val atrMove = max(data.spotPrice * (price?.atrPct ?: 0.003) * 1.5, data.spotPrice * 0.002)
         val support = data.supportZones.filter { it.isFinite() && it > 0.0 && it < data.spotPrice }
             .maxOrNull()
         val resistance = data.resistanceZones.filter { it.isFinite() && it > data.spotPrice }
             .minOrNull()
         val targetSpot = if (optionType == "CE") {
             resistance?.takeIf { it - data.spotPrice in (data.spotPrice * 0.0015)..(atrMove * 3.0) }
-                ?: data.spotPrice + atrMove
+                ?: (data.spotPrice + atrMove)
         } else {
             support?.takeIf { data.spotPrice - it in (data.spotPrice * 0.0015)..(atrMove * 3.0) }
-                ?: data.spotPrice - atrMove
+                ?: (data.spotPrice - atrMove)
         }
         val stopLossSpot = if (optionType == "CE") {
             support?.takeIf { data.spotPrice - it in (data.spotPrice * 0.001)..(atrMove * 2.0) }
-                ?: data.spotPrice - max(atrMove / 1.5, data.spotPrice * 0.001)
+                ?: (data.spotPrice - max(atrMove / 1.5, data.spotPrice * 0.001))
         } else {
             resistance?.takeIf { it - data.spotPrice in (data.spotPrice * 0.001)..(atrMove * 2.0) }
-                ?: data.spotPrice + max(atrMove / 1.5, data.spotPrice * 0.001)
+                ?: (data.spotPrice + max(atrMove / 1.5, data.spotPrice * 0.001))
         }
         val favorableMove = abs(targetSpot - data.spotPrice)
         val adverseMove = abs(stopLossSpot - data.spotPrice)
         val delta = abs(if (optionType == "CE") data.callDelta else data.putDelta)
             .takeIf { it in 0.05..1.0 } ?: 0.50
         val gamma = abs(data.gamma).takeIf { it.isFinite() } ?: 0.0
-        val rewardPremium = premiumMove(delta, gamma, favorableMove).coerceIn(entryPremium * 0.10, entryPremium * 1.50)
+        val rewardPremium = premiumMove(delta, gamma, favorableMove).coerceIn(entryPremium * 0.12, entryPremium * 1.50)
         val riskPremium = premiumMove(delta, gamma, adverseMove).coerceIn(entryPremium * 0.10, entryPremium * 0.80)
         val targetPremium = entryPremium + rewardPremium
         val stopLossPremium = max(0.01, entryPremium - riskPremium)
@@ -272,9 +394,14 @@ object OptionSignalConsensus {
         } else {
             String.format(Locale.US, "%.1f", optionRow.strike)
         }
+        val strength = if (consensus.tradeEligible) {
+            consensus.evidenceStrength
+        } else {
+            (abs(consensus.rawCompositeScore) * 100.0).toInt().coerceIn(20, 85)
+        }
         return LiveTradeSignal(
             recommendedContract = "${data.symbol} $strikeLabel $optionType",
-            action = if (optionType == "CE") "BUY CALL" else "BUY PUT",
+            action = action,
             optionType = optionType,
             strike = optionRow.strike,
             entrySpot = data.spotPrice,
@@ -284,7 +411,7 @@ object OptionSignalConsensus {
             targetPremium = targetPremium,
             stopLossPremium = stopLossPremium,
             riskRewardRatio = String.format(Locale.US, "%.2f:1", ratio),
-            confidenceScore = consensus.evidenceStrength
+            confidenceScore = strength
         )
     }
 
@@ -382,7 +509,7 @@ object OptionSignalConsensus {
     private fun regressionTrend(bars: List<MinuteBar>, atrPct: Double): RegressionTrend {
         val sample = bars.takeLast(15)
         if (sample.size < 6 || sample.any { it.close <= 0.0 }) return RegressionTrend(0.0, 0.0)
-        if (sample.zipWithNext().any { (left, right) -> right.time - left.time > 150_000L }) {
+        if (sample.zipWithNext().any { (left, right) -> right.time - left.time > 240_000L }) {
             return RegressionTrend(0.0, 0.0)
         }
         val x = sample.map { (it.time - sample.first().time) / 60_000.0 }
@@ -415,7 +542,7 @@ object OptionSignalConsensus {
         val sample = bars.subList(startIndex, bars.size)
         val elapsedMinutes = (latest.time - sample.first().time) / 60_000.0
         if (elapsedMinutes < minutes * 0.55 || elapsedMinutes > minutes * 1.8 ||
-            sample.zipWithNext().any { (left, right) -> right.time - left.time > 150_000L }
+            sample.zipWithNext().any { (left, right) -> right.time - left.time > 240_000L }
         ) return null
         val pathLength = sample.zipWithNext().sumOf { (left, right) -> abs(right.close - left.close) }
         if (pathLength <= 0.0) return 0.0
@@ -483,10 +610,12 @@ object OptionSignalConsensus {
     private fun optionFlowScore(data: OptionSentimentData): Double {
         val nearRows = data.optionChain.filter {
             it.strike > 0.0 && data.spotPrice > 0.0 &&
-                abs(it.strike - data.spotPrice) / data.spotPrice <= 0.02
+                abs(it.strike - data.spotPrice) / data.spotPrice <= 0.025
         }
         var weightedFlow = 0.0
         var totalWeight = 0.0
+        var netPutDelta = 0L
+        var netCallDelta = 0L
         nearRows.forEach { row ->
             val callSignal = buildupUnderlyingScore(row.callBuild, isCall = true)
             val putSignal = buildupUnderlyingScore(row.putBuild, isCall = false)
@@ -494,21 +623,39 @@ object OptionSignalConsensus {
             val putWeight = max(abs(row.putOiChange).toDouble(), if (putSignal != 0.0) 1.0 else 0.0)
             weightedFlow += callSignal * callWeight + putSignal * putWeight
             totalWeight += callWeight + putWeight
+            netCallDelta += row.callOiChange
+            netPutDelta += row.putOiChange
         }
         val buildupScore = if (totalWeight > 0.0) weightedFlow / totalWeight else 0.0
+        val totalAbsDelta = (abs(netPutDelta) + abs(netCallDelta)).toDouble()
+        val oiChangeImbalance = if (totalAbsDelta > 0.0) {
+            ((netPutDelta - netCallDelta) / totalAbsDelta).coerceIn(-1.0, 1.0)
+        } else 0.0
         val pcrOiScore = ratioScore(data.pcrOi)
         val pcrVolumeScore = ratioScore(data.pcrVolume)
         val narrativeScore = when {
-            containsAny(data.oiDirectionalRead, "bullish", "put-side support", "put writers") -> 0.5
-            containsAny(data.oiDirectionalRead, "bearish", "call-side resistance", "call writers") -> -0.5
+            containsAny(data.oiDirectionalRead, "bullish", "put-side support", "put writing", "put writers") -> 0.55
+            containsAny(data.oiDirectionalRead, "bearish", "call-side resistance", "call writing", "call writers") -> -0.55
+            containsAny(data.oiBuildupOverall, "bullish") -> 0.45
+            containsAny(data.oiBuildupOverall, "bearish") -> -0.45
             else -> 0.0
         }
-        return (
-            0.65 * buildupScore +
-                0.18 * pcrOiScore +
-                0.08 * pcrVolumeScore +
-                0.09 * narrativeScore
-            ).coerceIn(-1.0, 1.0)
+        return if (abs(buildupScore) > 0.01) {
+            (
+                0.60 * buildupScore +
+                    0.10 * oiChangeImbalance +
+                    0.15 * pcrOiScore +
+                    0.07 * pcrVolumeScore +
+                    0.08 * narrativeScore
+                ).coerceIn(-1.0, 1.0)
+        } else {
+            (
+                0.35 * oiChangeImbalance +
+                    0.35 * pcrOiScore +
+                    0.15 * pcrVolumeScore +
+                    0.15 * narrativeScore
+                ).coerceIn(-1.0, 1.0)
+        }
     }
 
     private fun hasDirectionalChainEvidence(data: OptionSentimentData): Boolean {

@@ -5,12 +5,14 @@ import logging
 import threading
 import json
 import argparse
+import math
+import pickle
 import numpy as np
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from collections import deque, defaultdict
 import firebase_admin
-from firebase_admin import credentials, firestore
+from firebase_admin import credentials, firestore, messaging
 
 # Setup Path
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -18,6 +20,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from step1_fetch import get_option_chain
+from step1_fetch_angel import get_option_chain_angel
 from step2_parse import parse_option_chain
 from step7_dashboard import build_dashboard, json_safe
 from step6_buildup import classify_buildup
@@ -25,9 +28,13 @@ from step9_deep_dive_analysis import perform_deep_dive
 from utils.firebase_sync import sync_to_firestore
 from brokers.angel_one import start_live_feed, get_latest_spot, get_live_status
 from stock_alert.market_hours import market_status
-from stock_alert.price_action import analyze_price_action
+from stock_alert.price_action import analyze_price_action_or_unavailable
 from stock_alert.greeks import analyze_chain_greeks
+from stock_alert.live_signal_engine import select_optimal_strike
 from src.trend_detector import analyze_price_structure
+from oi_trend import fetch as fetch_oi_trend, today as get_oi_trend_today
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 log = logging.getLogger("CloudTerminal")
@@ -36,8 +43,13 @@ log = logging.getLogger("CloudTerminal")
 _chart_history = defaultdict(lambda: deque(maxlen=10000))
 _last_chain_refresh = defaultdict(int)
 _cached_chain = {}
+_cached_spot = {}
 _cached_df_prev = {}
 _cached_expiry = {}
+_oi_trend_reading_cache = {}
+_oi_trend_cache_updated_at = {}
+_oi_history_refresh_started = False
+OPTION_SYMBOLS = ("NIFTY", "BANKNIFTY", "SENSEX", "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS", "SBIN")
 
 # Option-chain positioning changes more slowly than a quote feed.  Keep the
 # analysis cadence in one place so the scheduler and the mobile client agree.
@@ -48,6 +60,188 @@ try:
 except (OSError, json.JSONDecodeError):
     CONFIG = {}
 REFRESH_SECONDS = max(60, int(CONFIG.get("refresh_minutes", 5)) * 60)
+OI_TREND_DATA_DIR = os.path.join(ROOT, "oi_data")
+
+
+def _refresh_oi_trend_history():
+    latest_completed_session = datetime.now(IST).date() - timedelta(days=1)
+    try:
+        fetch_oi_trend(
+            OI_TREND_DATA_DIR,
+            latest_completed_session - timedelta(days=14),
+            latest_completed_session,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        log.warning("Could not refresh NSE OI trend history: %s", error)
+
+
+def _start_oi_trend_history_refresh():
+    global _oi_history_refresh_started
+    if _oi_history_refresh_started:
+        return
+    _oi_history_refresh_started = True
+    threading.Thread(
+        target=_refresh_oi_trend_history,
+        name="nse-oi-history-refresh",
+        daemon=True,
+    ).start()
+
+
+def acquire_runner_lock(lock_path=None):
+    path = lock_path or os.path.join(ROOT, "logs", "cloud_market_runner.lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    handle = open(path, "a+b")
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"\0")
+        handle.flush()
+    handle.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, BlockingIOError):
+        handle.close()
+        return None
+    return handle
+
+
+def _get_oi_trend_reading(symbol):
+    if symbol not in {"NIFTY", "BANKNIFTY"}:
+        return {
+            "available": False,
+            "symbol": symbol,
+            "limitation": "The F1-F11 study in the attached specification covers NIFTY and BANKNIFTY only.",
+        }
+
+    now = time.monotonic()
+    cached_at = _oi_trend_cache_updated_at.get(symbol, 0)
+    if now - cached_at < 300:
+        return dict(_oi_trend_reading_cache[symbol])
+
+    try:
+        reading = get_oi_trend_today(OI_TREND_DATA_DIR, symbol)
+    except (OSError, EOFError, pickle.UnpicklingError, ValueError, KeyError) as error:
+        log.warning("NSE OI trend data unavailable for %s: %s", symbol, error)
+        reading = {
+            "symbol": symbol,
+            "reading": "UNAVAILABLE",
+            "reason": str(error),
+        }
+
+    available = reading.get("F11_trend") in {"BULLISH", "BEARISH", "NEUTRAL"}
+    reading.update({
+        "available": available,
+        "symbol": symbol,
+        "exchange_date": reading.get("date", ""),
+        "tested_hit_rate": "",
+        "limitation": (
+            "Historical daily NSE F&O close; context only, not a guaranteed next-day signal. "
+            "Run the two-year backtest separately before interpreting an edge."
+        ) if available else (
+            "NSE F&O history is unavailable or incomplete. Download daily bhavcopies; "
+            "F11 remains unavailable until both futures and option-chain inputs exist."
+        ),
+    })
+    _oi_trend_reading_cache[symbol] = dict(reading)
+    _oi_trend_cache_updated_at[symbol] = now
+    return reading
+
+
+def _fetch_option_chain(symbol, spot_price=None):
+    if symbol == "SENSEX":
+        return get_option_chain_angel(symbol, spot_price)
+    return get_option_chain(symbol)
+
+
+def _trade_notification_payload(symbol, deep_analysis, live_signal):
+    if not live_signal or live_signal.get("action") not in ("BUY CALL", "BUY PUT"):
+        return None
+
+    try:
+        strike = float(live_signal.get("strike") or 0)
+        entry = float(live_signal.get("estimated_premium") or 0)
+        target = float(live_signal.get("target_premium") or 0)
+        stop_loss = float(live_signal.get("stop_loss_premium") or 0)
+        target_spot = float(live_signal.get("target_spot") or 0)
+        stop_loss_spot = float(live_signal.get("stop_loss_spot") or 0)
+        if any(
+            not math.isfinite(value) or value <= 0
+            for value in (strike, entry, target, stop_loss, target_spot, stop_loss_spot)
+        ):
+            return None
+        if target <= entry or stop_loss >= entry:
+            return None
+    except (TypeError, ValueError):
+        return None
+
+    contract = str(live_signal.get("recommended_contract") or "").strip()
+    reason = str(deep_analysis.get("summary") or deep_analysis.get("entry_condition") or "").strip()
+    if not contract or not reason:
+        return None
+
+    action = str(live_signal["action"])
+    body = (
+        f"{action}: {contract}\n"
+        f"Entry ₹{entry:.2f} · Target ₹{target:.2f} · SL ₹{stop_loss:.2f}\n"
+        f"Spot target ₹{target_spot:.2f} · spot SL ₹{stop_loss_spot:.2f}\n"
+        f"Why active: {reason}"
+    )
+    return {
+        "title": f"TRADE ACTIVE · {symbol}",
+        "body": body,
+        "symbol": str(symbol),
+        "action": action,
+        "contract": contract,
+        "strike": f"{strike:g}",
+        "entry_premium": f"{entry:.2f}",
+        "target_premium": f"{target:.2f}",
+        "stop_loss_premium": f"{stop_loss:.2f}",
+        "target_spot": f"{target_spot:.2f}",
+        "stop_loss_spot": f"{stop_loss_spot:.2f}",
+        "reason": reason,
+    }
+
+
+def _notify_trade_active(db, symbol, payload):
+    state_ref = db.collection("option_trade_alert_state").document(symbol)
+    try:
+        state = state_ref.get()
+        previous = (state.to_dict() or {}) if state.exists else {}
+        if payload is None:
+            if previous.get("is_active"):
+                state_ref.set({"is_active": False}, merge=True)
+            return
+
+        signature = f"{payload['action']}|{payload['contract']}"
+        if previous.get("is_active") and previous.get("signature") == signature:
+            return
+
+        sent = 0
+        token_documents = db.collection_group("notification_tokens").stream()
+        for token_document in token_documents:
+            token = token_document.id
+            try:
+                messaging.send(messaging.Message(fid=token, data=payload))
+                sent += 1
+            except Exception as error:
+                log.error("Failed to send trade alert to a registered device: %s", error)
+
+        if sent:
+            state_ref.set({
+                "is_active": True,
+                "signature": signature,
+                "notified_at": datetime.now(IST).isoformat(),
+            }, merge=True)
+            log.info("Sent %s trade-active alert to %d device(s).", symbol, sent)
+        else:
+            log.warning("No registered device received the %s trade-active alert.", symbol)
+    except Exception:
+        log.exception("Could not process the %s trade-active alert.", symbol)
+
 
 def load_initial_history(db, symbols):
     for sym in symbols:
@@ -61,17 +255,23 @@ def load_initial_history(db, symbols):
 
 def calculate_technicals(prices):
     if len(prices) < 14: return {"rsi": "-", "macd": "-", "trendline": "N/A", "candle": "N/A"}
-    deltas = np.diff(prices)
+    recent = prices[-60:]
+    deltas = np.diff(recent)
     gain = np.where(deltas > 0, deltas, 0)
     loss = np.where(deltas < 0, -deltas, 0)
     avg_gain = np.mean(gain[-14:])
     avg_loss = np.mean(loss[-14:])
     rsi = 100 - (100 / (1 + (avg_gain/avg_loss))) if avg_loss != 0 else 100
-    ema12 = pd.Series(prices).ewm(span=12).mean().iloc[-1]
-    ema26 = pd.Series(prices).ewm(span=26).mean().iloc[-1]
+    series = pd.Series(recent)
+    ema9 = series.ewm(span=9, adjust=False).mean().iloc[-1]
+    ema21 = series.ewm(span=21, adjust=False).mean().iloc[-1]
+    ema12 = series.ewm(span=12, adjust=False).mean().iloc[-1]
+    ema26 = series.ewm(span=26, adjust=False).mean().iloc[-1]
     macd = ema12 - ema26
-    slope = (prices[-1] - prices[0]) / len(prices)
-    return {"rsi": round(rsi, 1), "macd": round(macd, 2), "trendline": "Bullish" if slope > 0 else "Bearish", "candle": "Bullish" if prices[-1] > prices[-2] else "Bearish"}
+    slope_window = recent[-20:] if len(recent) >= 20 else recent
+    slope = (slope_window[-1] - slope_window[0]) / max(len(slope_window), 1)
+    trendline = "Bullish" if (ema9 > ema21 and slope >= 0) or slope > 0 else "Bearish" if (ema9 < ema21 and slope <= 0) or slope < 0 else "Neutral"
+    return {"rsi": round(rsi, 1), "macd": round(macd, 2), "trendline": trendline, "candle": "Bullish" if recent[-1] > recent[-2] else "Bearish"}
 
 def _get_trade_decision(data, tech, structure):
     sig = data.get('final_signal', 'Neutral')
@@ -93,12 +293,23 @@ def _deep_analysis_summary(data, structure, greeks, price_action):
     score = 0
 
     option_read = (data.get("oi_directional_read") or "").lower()
+    buildup_overall = (data.get("oi_buildup_overall") or "").lower()
     pressure = (deep.get("market_pressure") or "").lower()
     price_read = (price_action.get("reading") or "").lower()
     chart_trend = (structure.get("trend") or "Neutral")
+    pcr_oi = float(data.get("pcr_oi") or 1.0)
 
     if signal != "Neutral" and signal.lower() in option_read:
         confirmations.append("OI positioning agrees with the directional read")
+        score += 1
+    if signal != "Neutral" and signal.lower() in buildup_overall:
+        confirmations.append("Option chain buildup agrees with the directional read")
+        score += 1
+    if signal == "Bullish" and pcr_oi >= 1.1:
+        confirmations.append(f"Put-heavy PCR OI ({pcr_oi:.2f}) supports upside")
+        score += 1
+    elif signal == "Bearish" and 0 < pcr_oi <= 0.9:
+        confirmations.append(f"Call-heavy PCR OI ({pcr_oi:.2f}) caps upside")
         score += 1
     if signal == "Bullish" and "buying" in pressure:
         confirmations.append("Put-side volume supports the bullish read")
@@ -117,9 +328,13 @@ def _deep_analysis_summary(data, structure, greeks, price_action):
         score += 1
 
     votes = []
-    if "bullish" in option_read:
+    if "bullish" in option_read or "bullish" in buildup_overall:
         votes.append("Bullish")
-    elif "bearish" in option_read:
+    elif "bearish" in option_read or "bearish" in buildup_overall:
+        votes.append("Bearish")
+    if pcr_oi >= 1.1:
+        votes.append("Bullish")
+    elif 0 < pcr_oi <= 0.9:
         votes.append("Bearish")
     if "bullish" in (deep.get("vol_pcr_sentiment") or "").lower() or "buying" in pressure:
         votes.append("Bullish")
@@ -183,7 +398,7 @@ def _deep_analysis_summary(data, structure, greeks, price_action):
         "next_candle_outlook": next_candle,
     }
 
-def build_full_analysis(symbol):
+def build_full_analysis(symbol, db=None):
     try:
         now = time.time()
         live_spot = get_latest_spot(symbol)
@@ -191,18 +406,31 @@ def build_full_analysis(symbol):
             _chart_history[symbol].append({"time": int(now * 1000), "value": float(live_spot)})
 
         if now - _last_chain_refresh[symbol] >= REFRESH_SECONDS or symbol not in _cached_chain:
-            raw = get_option_chain(symbol)
+            raw = _fetch_option_chain(symbol, live_spot)
             df, spot_chain = parse_option_chain(raw, expiry=raw.get("_selected_expiry"))
+            if spot_chain is not None and float(spot_chain) > 0.0:
+                _cached_spot[symbol] = float(spot_chain)
+                if not live_spot:
+                    _chart_history[symbol].append({
+                        "time": int(now * 1000),
+                        "value": float(spot_chain),
+                    })
             _cached_df_prev[symbol] = _cached_chain.get(symbol, df)
             _cached_chain[symbol] = df
-            _cached_expiry[symbol] = raw.get("_selected_expiry", "")
+            _cached_expiry[symbol] = raw.get("_selected_expiry", raw.get("expiry", ""))
             _last_chain_refresh[symbol] = now
 
         if symbol in _cached_chain:
             df = _cached_chain[symbol]
             df_prev = _cached_df_prev.get(symbol, df)
             prices = [s['value'] for s in _chart_history[symbol]]
-            spot = live_spot if live_spot else prices[-1] if prices else 23400
+            spot = live_spot if live_spot and float(live_spot) > 0.0 else _cached_spot.get(symbol)
+            if not spot and prices:
+                spot = prices[-1]
+            if not spot or not float(spot) > 0.0:
+                log.error("No valid live or option-chain spot price is available for %s", symbol)
+                return False
+            spot = float(spot)
 
             tech = calculate_technicals(prices)
             structure = analyze_price_structure(prices)
@@ -253,10 +481,10 @@ def build_full_analysis(symbol):
             data["option_chain"] = full_chain.to_dict("records")
             data["chain_expiry"] = str(_cached_expiry.get(symbol, ""))
             data["chain_updated_at"] = datetime.fromtimestamp(
-                _last_chain_refresh[symbol]
+                _last_chain_refresh[symbol], tz=IST
             ).strftime("%Y-%m-%d %H:%M:%S")
             data["greeks"] = json_safe(analyze_chain_greeks(df, spot))
-            data["price_action"] = json_safe(analyze_price_action(symbol))
+            data["price_action"] = json_safe(analyze_price_action_or_unavailable(symbol))
             data["deep_analysis"] = _deep_analysis_summary(
                 data, structure, data["greeks"], data["price_action"]
             )
@@ -271,16 +499,50 @@ def build_full_analysis(symbol):
             else:
                 data["deep_analysis"]["option_contract"] = "WAIT"
                 data["deep_analysis"]["option_premium"] = 0
+            direction = data["deep_analysis"]["direction"]
+            trade_action = {
+                "CALL WATCH": "BUY CALL",
+                "PUT WATCH": "BUY PUT",
+            }.get(direction)
+            live_signal = (
+                select_optimal_strike(symbol, spot, trade_action, option_chain=full_chain)
+                if trade_action else None
+            )
+            if live_signal:
+                ltp_column = "call_ltp" if live_signal["option_type"] == "CE" else "put_ltp"
+                matching_rows = full_chain[
+                    (full_chain["strike"] - float(live_signal["strike"])).abs() < 0.5
+                ]
+                chain_ltp = (
+                    float(matching_rows.iloc[0][ltp_column])
+                    if not matching_rows.empty else 0
+                )
+                if not math.isfinite(chain_ltp) or chain_ltp <= 0:
+                    live_signal = None
+            data["live_trade_signal"] = json_safe(live_signal or {})
+            notification = _trade_notification_payload(
+                symbol, data["deep_analysis"], live_signal
+            )
             data["spot_history"] = list(_chart_history[symbol])
-            data["fetched_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            data["fetched_at"] = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
             feed = get_live_status(symbol)
-            source = "Angel One live quote" if feed.get("connected") and (feed.get("tick_age") or 0) <= 30 else "NSE option chain"
+            chain_source = "Angel One BSE option chain" if symbol == "SENSEX" else "NSE option chain"
+            source = (
+                "Angel One live quote"
+                if feed.get("connected") and (feed.get("tick_age") or 0) <= 30
+                else chain_source
+            )
             data["market_status_str"] = (
                 f"OPEN | {CONFIG.get('refresh_minutes', 5)} MIN ANALYSIS | {source} | "
                 f"{data['fetched_at']}"
             )
+            data["oi_trend_reading"] = _get_oi_trend_reading(symbol)
 
-            sync_to_firestore("option_sentiment", symbol, json_safe(data))
+            if not sync_to_firestore("option_sentiment", symbol, json_safe(data)):
+                log.error("Sentiment data for %s was not published to Firestore.", symbol)
+                return False
+            if db is not None:
+                _notify_trade_active(db, symbol, notification)
             log.info(f"V62.2 PUSH: {symbol} Pattern: {structure.get('chart_pattern')}")
             return True
         log.error("No option chain data was available for %s", symbol)
@@ -291,13 +553,12 @@ def build_full_analysis(symbol):
         return False
 
 def main_loop(run_once=False):
-    SYMBOLS = ["NIFTY", "BANKNIFTY"]
+    SYMBOLS = OPTION_SYMBOLS
     if not firebase_admin._apps:
         cred = credentials.Certificate(os.path.join(ROOT, "..", "service-account.json"))
         firebase_admin.initialize_app(cred)
     db = firestore.client()
     load_initial_history(db, SYMBOLS)
-    for s in SYMBOLS: start_live_feed(s)
 
     if run_once:
         status = market_status()
@@ -310,6 +571,9 @@ def main_loop(run_once=False):
                 "results": "Option data was not refreshed because the market is closed.",
             }, merge=True)
             raise RuntimeError(f"Market is not open ({status.get('reason')}); no option data was refreshed")
+        _start_oi_trend_history_refresh()
+        for symbol in SYMBOLS:
+            start_live_feed(symbol)
         db.collection("option_scans").document("status").set({
             "status": "Option analysis started...",
             "is_scanning": True,
@@ -322,18 +586,20 @@ def main_loop(run_once=False):
                 "is_scanning": True,
                 "progress": 7 if index == 0 else 50,
             }, merge=True)
-            if not build_full_analysis(symbol):
+            if not build_full_analysis(symbol, db):
                 raise RuntimeError(f"Option analysis failed for {symbol}; check the manual_option.log output")
         db.collection("option_scans").document("status").set({
             "status": "Option analysis complete",
             "is_scanning": False,
             "progress": 100,
             "last_scan_time": datetime.now().strftime("%d-%m-%Y %H:%M:%S"),
-            "results": "Option analysis refreshed for NIFTY and BANKNIFTY.",
+            "results": "Option analysis refreshed for " + ", ".join(SYMBOLS) + ".",
         }, merge=True)
         return
 
+    feed_started = False
     while True:
+        cycle_started = time.monotonic()
         try:
             status = market_status()
             if not status.get("is_open"):
@@ -343,9 +609,13 @@ def main_loop(run_once=False):
                 log.info("Market is not open (%s); waiting.", status.get("reason"))
                 time.sleep(min(60, REFRESH_SECONDS))
                 continue
-            cycle_started = time.monotonic()
+            if not feed_started:
+                _start_oi_trend_history_refresh()
+                for symbol in SYMBOLS:
+                    start_live_feed(symbol)
+                feed_started = True
             for sym in SYMBOLS:
-                build_full_analysis(sym)
+                build_full_analysis(sym, db)
                 time.sleep(1)
         except Exception as e:
             log.error(f"Crash: {e}")
@@ -356,4 +626,8 @@ def main_loop(run_once=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Sync option analysis to Firebase.")
     parser.add_argument("--once", action="store_true", help="Run one market-hours refresh and exit.")
+    _runner_lock_handle = acquire_runner_lock()
+    if _runner_lock_handle is None:
+        log.warning("Another Option market runner already holds the process lock; exiting duplicate instance.")
+        raise SystemExit(0)
     main_loop(run_once=parser.parse_args().once)

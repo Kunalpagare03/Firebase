@@ -1,7 +1,7 @@
 {
   "symbol": "NIFTY",
   "supported_symbols": ["NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX"],
-  "refresh_minutes": 5,
+  "refresh_minutes": 3,
   "log_file": "sentiment_log.csv",
   "use_live_api": true,
   "data_source": "nse",

@@ -40,7 +40,7 @@ fun liveScannerQualityChecks(item: StockScanItem, nowMillis: Long = System.curre
 
     if (!bullishBuy ||
         item.symbol.isBlank() ||
-        price <= 0.0 ||
+        price < 50.0 ||
         item.stopLoss <= 0.0 ||
         item.stopLoss >= price ||
         item.targetPrice <= price ||

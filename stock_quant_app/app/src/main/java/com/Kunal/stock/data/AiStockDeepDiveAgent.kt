@@ -50,7 +50,7 @@ object AiStockDeepDiveAgent {
         val scoredPicks = items.mapNotNull { item ->
             try {
                 val price = if (item.close > 0.0) item.close else item.entry
-                if (!price.isFinite() || price <= 0.0 || item.symbol.isBlank()) return@mapNotNull null
+                if (!price.isFinite() || price < 50.0 || item.symbol.isBlank()) return@mapNotNull null
 
                 // 1. Momentum & Trend Score (0-25)
                 var trendScore = 10

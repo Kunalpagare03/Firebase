@@ -140,6 +140,8 @@ def analyse_symbol(symbol):
     close = close.loc[history.index]
     volume = volume.loc[history.index]
     latest = float(close.iloc[-1])
+    if latest < 50.0:
+        return None
     previous = float(close.iloc[-2])
     bar_high = float(history["High"].iloc[-1])
     bar_low = float(history["Low"].iloc[-1])

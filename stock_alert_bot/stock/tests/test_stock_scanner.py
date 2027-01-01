@@ -151,3 +151,23 @@ def test_stock_scanner_analyse_symbol_emits_bar_date_and_candles(monkeypatch):
     ist = timezone(timedelta(hours=5, minutes=30))
     assert "3:15 PM" in _scan_session_label(datetime(2026, 12, 31, 15, 15, tzinfo=ist))
     assert "Evening" in _scan_session_label(datetime(2026, 12, 31, 16, 5, tzinfo=ist))
+
+
+def test_stock_scanner_excludes_stocks_below_50_rupees(monkeypatch):
+    dates = pd.date_range(end="2026-12-31", periods=70, freq="D")
+    closes = [30.0 + i * 0.1 for i in range(70)]
+    history = pd.DataFrame({
+        "Open": [v - 0.2 for v in closes],
+        "High": [v + 0.5 for v in closes],
+        "Low": [v - 0.4 for v in closes],
+        "Close": closes,
+        "Volume": [50000] * 70,
+    }, index=dates)
+
+    class FakeTicker:
+        def history(self, **kwargs):
+            return history
+
+    monkeypatch.setattr("stock_scanner.yf.Ticker", lambda symbol: FakeTicker())
+
+    assert analyse_symbol("PENNY.NS") is None

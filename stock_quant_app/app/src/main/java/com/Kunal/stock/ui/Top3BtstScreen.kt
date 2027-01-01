@@ -79,13 +79,17 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
         }
     }
 
-    // Isolate strictly ONLY Top 3 BTST / Next-Open stocks
+    // Isolate strictly ONLY Top 3 BTST / Next-Open stocks (>= ₹50 price floor)
     val top3Picks = remember(refreshedItems) {
-        val bullish = refreshedItems.filter {
+        val eligible = refreshedItems.filter {
+            val price = if (it.close > 0.0) it.close else it.entry
+            price >= 50.0
+        }
+        val bullish = eligible.filter {
             !it.analysisSide.equals("Bearish", ignoreCase = true) &&
                 !it.recommendation.contains("SELL", ignoreCase = true)
         }
-        AiStockDeepDiveAgent.analyzeScanItems(bullish.ifEmpty { refreshedItems }, maxPicks = 3)
+        AiStockDeepDiveAgent.analyzeScanItems(bullish.ifEmpty { eligible }, maxPicks = 3)
     }
 
     // Auto-archive the Top 3 picks daily into SQLite for Next-Open / Target vs SL tracking
@@ -319,6 +323,7 @@ private suspend fun runFastOnDeviceBtstScan(
                     onProgress(done, universe.size)
                     if (candles.size < 25) return@async
                     val last = candles.last()
+                    if (last.close < 50.0) return@async
                     val prev = candles[candles.lastIndex - 1]
                     val ema20 = candles.takeLast(20).map { it.close }.average()
                     val avgVol = candles.dropLast(1).takeLast(20).map { it.volume.toDouble() }.average().coerceAtLeast(1.0)

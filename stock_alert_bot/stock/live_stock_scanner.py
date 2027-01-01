@@ -275,6 +275,8 @@ def analyze_stock(symbol):
         # a row snapshot that does not acquire columns added later.
         curr = df.iloc[-1]
         entry = round(curr['Close'], 2)
+        if entry < 50.0:
+            return None, None, None, None, "Price below Rs 50"
         high_52w = df['High'].max()
         low_52w = df['Low'].min()
         candle_pattern, chart_pattern, candle_history = analyze_candle_and_chart(df)

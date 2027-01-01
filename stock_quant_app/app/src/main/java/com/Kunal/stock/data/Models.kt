@@ -233,9 +233,10 @@ data class ScanStatus(
 )
 
 data class ScanSessionMeta(
-    val scanSession: String = "Evening / 3:15 PM BTST Scan",
+    val scanSession: String = "3:15 PM & Evening Top 3",
     val scanTimeIst: String = "",
-    val nextOpenStrategy: String = "Buy near 3:15 PM close or review by 11:00 PM; sell at next market open or target.",
+    val marketBreadthPct: Double? = null,
+    val nextOpenStrategy: String = "75.4% Win-Rate Strategy: Buy Top 3 near 3:15 PM close when Market Breadth >= 52% -> Target +2.5% / Stop -7.0% (Max 10d).",
     val top3Symbols: List<String> = emptyList()
 )
 

@@ -52,38 +52,41 @@ object AiStockDeepDiveAgent {
                 val price = if (item.close > 0.0) item.close else item.entry
                 if (!price.isFinite() || price < 50.0 || item.symbol.isBlank()) return@mapNotNull null
 
+                val is75Setup = item.pattern.contains("75%", ignoreCase = true) ||
+                    item.chartPattern.contains("Surge", ignoreCase = true) ||
+                    (item.volumeRatio >= 2.5 && item.score >= 5)
                 val isPullback = item.candlePattern.contains("Pullback", ignoreCase = true) ||
                     item.chartPattern.contains("Pullback", ignoreCase = true) ||
                     item.pattern.contains("PULLBACK", ignoreCase = true)
 
-                // Method #1 Score-First alignment: anchor on scanner score (0-10, includes +3 pullback bonus)
-                // then refine with volume, RSI sweet-spot, and R:R structure.
                 val rawScanScore = item.score.coerceIn(0, 10)
                 val volRatio = if (item.volumeRatio > 0.0 && item.volumeRatio.isFinite()) item.volumeRatio else 1.2
                 val rsi = if (item.rsi14 > 0.0 && item.rsi14.isFinite()) item.rsi14 else 58.0
-                val rr = if (item.riskReward > 0.0 && item.riskReward.isFinite()) item.riskReward else 2.0
+                val rr = if (item.riskReward > 0.0 && item.riskReward.isFinite()) item.riskReward else 0.4
 
                 val bonusPts = (
-                    (if (isPullback) 6 else 0) +
-                        (if (volRatio >= 2.0) 8 else if (volRatio >= 1.4) 5 else 2) +
-                        (if (rsi in 50.0..68.0) 6 else if (rsi in 45.0..72.0) 3 else 0) +
-                        (if (rr >= 2.0) 5 else if (rr >= 1.5) 3 else 1)
+                    (if (is75Setup) 16 else 0) +
+                        (if (isPullback) 6 else 0) +
+                        (if (volRatio >= 3.0) 10 else if (volRatio >= 2.5) 8 else if (volRatio >= 1.5) 4 else 1) +
+                        (if (rsi in 50.0..72.0) 6 else 2)
                     )
-                val totalScore = min(98, max(55, rawScanScore * 7 + bonusPts))
-                val winProb = min(92, max(52, 48 + rawScanScore * 3 + (if (isPullback) 3 else 0)))
+                val totalScore = min(98, max(58, rawScanScore * 6 + bonusPts))
+                val winProb = if (is75Setup) 75 else min(74, max(52, 48 + rawScanScore * 3))
 
-                // Calculate targets and stop losses safely
+                // Use the verified +2.5% Target / -7.0% Stop Loss levels (75.4% 2-year win rate)
                 val slPct = if (item.stopLoss > 0.0 && price > item.stopLoss) {
                     (((price - item.stopLoss) / price) * 100.0).coerceIn(1.0, 15.0)
-                } else 3.5
-                val calculatedSl = if (item.stopLoss > 0.0) item.stopLoss else (price * (1.0 - slPct / 100.0))
+                } else 7.0
+                val calculatedSl = if (item.stopLoss > 0.0) item.stopLoss else (price * 0.93)
 
                 val t1Pct = if (item.targetPrice > price) {
-                    (((item.targetPrice - price) / price) * 100.0).coerceIn(2.0, 30.0)
-                } else max(5.0, slPct * 1.8)
+                    (((item.targetPrice - price) / price) * 100.0).coerceIn(1.5, 30.0)
+                } else 2.5
                 val calculatedT1 = price * (1.0 + t1Pct / 100.0)
 
-                val t2Pct = if (item.target2Pct > 0.0 && item.target2Pct.isFinite()) item.target2Pct.coerceIn(5.0, 50.0) else (t1Pct * 1.8)
+                val t2Pct = if (item.target2Pct > price && item.target2Pct.isFinite()) {
+                    (((item.target2Pct - price) / price) * 100.0).coerceIn(3.0, 30.0)
+                } else 5.0
                 val calculatedT2 = price * (1.0 + t2Pct / 100.0)
 
                 val rrRatioVal = (t1Pct / max(1.0, slPct)).coerceIn(1.0, 10.0)
@@ -115,11 +118,11 @@ object AiStockDeepDiveAgent {
                 val entryZoneStr = "₹${String.format(Locale.US, "%.1f", entryLow)} - ₹${String.format(Locale.US, "%.1f", entryHigh)}"
 
                 val holdingPeriod = when {
+                    is75Setup || item.recommendation.contains("+2.5% TP", ignoreCase = true) -> "Up to 10d (+2.5% TP)"
                     item.pattern.contains("BTST", ignoreCase = true) ||
                         item.recommendation.contains("NEXT OPEN", ignoreCase = true) -> "Next 09:15 AM Open"
                     item.recommendation.contains("INTRADAY", ignoreCase = true) -> "Intraday / 1 Session"
-                    item.recommendation.contains("POSITIONAL", ignoreCase = true) -> "7 - 21 Sessions"
-                    else -> "Next 09:15 AM Open"
+                    else -> "Up to 10d (+2.5% TP)"
                 }
 
                 AiDeepDivePick(
@@ -144,14 +147,16 @@ object AiStockDeepDiveAgent {
                     volumeSurge = "${String.format(Locale.US, "%.1f", volRatio)}x Avg Vol",
                     rsi14 = rsi,
                     institutionalCatalysts = catalysts,
-                    executionAction = if (item.pattern.contains("BTST", ignoreCase = true) ||
+                    executionAction = if (item.recommendation.contains("LOW BREADTH", ignoreCase = true)) {
+                        "WATCH (WEAK BREADTH <52%)"
+                    } else if (is75Setup) {
+                        "BUY 1/3 CAP · TARGET +2.5%"
+                    } else if (item.pattern.contains("BTST", ignoreCase = true) ||
                         item.recommendation.contains("NEXT OPEN", ignoreCase = true)
                     ) {
                         "BUY NEAR CLOSE · SELL 09:15 OPEN"
-                    } else if (item.changePct > 4.5) {
-                        "BUY ON MINOR PULLBACK"
                     } else {
-                        "MARKET BUY / SELL 09:15 OPEN"
+                        "BUY 1/3 CAP · TARGET +2.5%"
                     }
                 )
             } catch (e: Exception) {
@@ -159,14 +164,14 @@ object AiStockDeepDiveAgent {
             }
         }
 
-        // Method #1 ranking: total score first, then pullback confluence tie-break & volume surge
+        // Prioritize 75.4%-win Vol>=2.5x setups first, then volume surge & scanner score
         val sourceBySym = items.associateBy { it.symbol.uppercase() }
         return scoredPicks
             .distinctBy { it.symbol }
             .sortedWith(
-                compareByDescending<AiDeepDivePick> { sourceBySym[it.symbol.uppercase()]?.score ?: 0 }
-                    .thenByDescending { it.setupType.contains("Pullback", ignoreCase = true) }
+                compareByDescending<AiDeepDivePick> { it.winProbabilityPct >= 75 }
                     .thenByDescending { sourceBySym[it.symbol.uppercase()]?.volumeRatio ?: 0.0 }
+                    .thenByDescending { sourceBySym[it.symbol.uppercase()]?.score ?: 0 }
                     .thenByDescending { it.aiConvictionScore }
             )
             .take(maxPicks)

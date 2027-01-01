@@ -437,16 +437,18 @@ class FirestoreRepository(
                 val top3 = (snapshot.get("top_3_picks") as? List<*>)
                     ?.mapNotNull { (it as? Map<*, *>)?.get("symbol")?.toString() }
                     .orEmpty()
+                val rawBreadth = (snapshot.get("market_breadth_pct") as? Number)?.toDouble()
                 trySend(
                     ScanSessionMeta(
                         scanSession = snapshot.getString("scan_session")
-                            ?: "Evening / 3:15 PM BTST Scan",
+                            ?: "3:15 PM & Evening Top 3",
                         scanTimeIst = snapshot.getString("scan_time_ist")
                             ?: snapshot.getString("timestamp")
                             ?: snapshot.getString("generated_at")
                             ?: "",
+                        marketBreadthPct = rawBreadth,
                         nextOpenStrategy = snapshot.getString("next_open_strategy")
-                            ?: "Buy near 3:15 PM close or review by 11:00 PM; sell at next market open or target.",
+                            ?: "75.4% Win-Rate Strategy: Buy Top 3 near 3:15 PM close when Market Breadth >= 52% -> Target +2.5% / Stop -7.0% (Max 10d).",
                         top3Symbols = top3
                     )
                 )

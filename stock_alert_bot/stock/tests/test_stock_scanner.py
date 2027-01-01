@@ -124,11 +124,14 @@ def test_analyze_stock_retries_transient_empty_history(monkeypatch):
 
 def test_stock_scanner_analyse_symbol_emits_bar_date_and_candles(monkeypatch):
     dates = pd.date_range(end="2026-12-31", periods=70, freq="D")
-    closes = [100.0 + i * 0.6 for i in range(70)]
+    closes = [100.0 + i * 0.6 for i in range(69)] + [144.0]
+    opens = [v - 0.5 for v in closes[:-1]] + [141.5]
+    highs = [v + 1.5 for v in closes[:-1]] + [144.5]
+    lows = [v - 1.2 for v in closes[:-1]] + [141.0]
     history = pd.DataFrame({
-        "Open": [v - 0.5 for v in closes],
-        "High": [v + 1.5 for v in closes],
-        "Low": [v - 1.2 for v in closes],
+        "Open": opens,
+        "High": highs,
+        "Low": lows,
         "Close": closes,
         "Volume": [150000] * 69 + [450000],
     }, index=dates)
@@ -143,8 +146,10 @@ def test_stock_scanner_analyse_symbol_emits_bar_date_and_candles(monkeypatch):
 
     assert row is not None
     assert row["bar_date"] == "2026-12-31"
-    assert row["target_price"] > row["close"]
-    assert row["stop_loss"] < row["close"]
+    assert row["target_price"] == round(row["close"] * 1.025, 2)
+    assert row["stop_loss"] == round(row["close"] * 0.93, 2)
+    assert row["is_75_win_setup"] is True
+    assert row["above_sma50"] is True
     assert row["ema20"] > 0
     assert len(row["candles"]) == 25
 

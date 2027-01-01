@@ -43,11 +43,11 @@ FALLBACK_SYMBOLS = [
     "RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS", "TCS.NS",
     "SBIN.NS", "AXISBANK.NS", "KOTAKBANK.NS", "INDUSINDBK.NS", "BANKBARODA.NS",
     "ITC.NS", "HINDUNILVR.NS", "NESTLEIND.NS", "ASIANPAINT.NS", "TITAN.NS",
-    "MARUTI.NS", "M&M.NS", "BAJAJ-AUTO.NS", "EICHERMOT.NS", "TATAMOTORS.NS",
+    "MARUTI.NS", "M&M.NS", "BAJAJ-AUTO.NS", "EICHERMOT.NS", "TMPV.NS",
     "BHARTIARTL.NS", "SUNPHARMA.NS", "DRREDDY.NS", "CIPLA.NS", "APOLLOHOSP.NS",
     "LT.NS", "ULTRACEMCO.NS", "POWERGRID.NS", "NTPC.NS", "ONGC.NS",
     "TATASTEEL.NS", "JSWSTEEL.NS", "HINDALCO.NS", "COALINDIA.NS", "ADANIENT.NS",
-    "WIPRO.NS", "HCLTECH.NS", "TECHM.NS", "LTIM.NS", "PERSISTENT.NS",
+    "WIPRO.NS", "HCLTECH.NS", "TECHM.NS", "PERSISTENT.NS",
     "TRENT.NS", "BEL.NS", "HAL.NS", "DIXON.NS", "POLYCAB.NS",
     "SIEMENS.NS", "ABB.NS", "CANBK.NS", "AMBUJACEM.NS", "VEDL.NS",
     "BANDHANBNK.NS", "IDFCFIRSTB.NS", "FEDERALBNK.NS", "AUROPHARMA.NS", "TORNTPHARM.NS",
@@ -172,9 +172,42 @@ def analyse_symbol(symbol):
     candle_range = max(bar_high - bar_low, 0.01)
     close_strength = (latest - bar_low) / candle_range
     change_pct = (latest / previous - 1) * 100 if previous else 0
-    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema20_series = close.ewm(span=20, adjust=False).mean()
+    ema50_series = close.ewm(span=50, adjust=False).mean()
+    ema20 = float(ema20_series.iloc[-1])
+    vol_sma20 = volume.rolling(20).mean()
+
+    # Chartink Cash EMA 20/50 Pullback Breakout condition (plus >= Rs 50 price floor)
+    pullback_breakout = False
+    if len(history) >= 55:
+        ema20_1 = float(ema20_series.iloc[-2])
+        ema50_1 = float(ema50_series.iloc[-2])
+        ema50_6 = float(ema50_series.iloc[-7])
+        c1 = float(close.iloc[-2])
+        h1 = float(history["High"].iloc[-2])
+        l1 = float(history["Low"].iloc[-2])
+        vol20_1 = float(vol_sma20.iloc[-2]) if pd.notna(vol_sma20.iloc[-2]) else 0.0
+        max15_2 = float(history["High"].iloc[-17:-2].max()) if len(history) >= 17 else 0.0
+        if all(pd.notna(v) for v in (ema20_1, ema50_1, ema50_6, c1, h1, l1, vol20_1, max15_2)):
+            pullback_breakout = bool(
+                ema20_1 > ema50_1
+                and ema50_1 > ema50_6
+                and c1 >= ema50_1
+                and c1 < ema20_1
+                and l1 >= ema50_1 * 0.97
+                and max15_2 > ema20_1 * 1.03
+                and c1 >= 20.0
+                and latest >= 50.0
+                and vol20_1 * c1 >= 10_000_000.0
+                and h1 * 0.90 <= l1 <= h1 * 0.99
+                and latest >= h1 * 1.0005
+                and latest * 0.90 <= l1 < latest * 0.99
+            )
+
     score = 0
     signals = []
+    if pullback_breakout:
+        score += 3; signals.append("EMA20/50 pullback breakout above yesterday's high")
     if latest > sma20 > sma50:
         score += 2; signals.append("Above rising SMA20/SMA50")
     if latest > ema20:
@@ -192,12 +225,16 @@ def analyse_symbol(symbol):
     rsi_val = _rsi(close)
     if 50 <= rsi_val <= 70:
         score += 1; signals.append(f"RSI {rsi_val:.0f} BTST sweet spot")
-    if latest < sma20:
+    if latest < sma20 and not pullback_breakout:
         score -= 2; signals.append("Below SMA20")
     if volume_ratio < 0.7:
         score -= 1; signals.append("Weak volume")
-    pattern = "Strong BTST Close" if close_strength >= 0.7 and latest > float(history["Open"].iloc[-1]) else ("Bullish close" if latest > float(history["Open"].iloc[-1]) else "Bearish close")
-    if body / candle_range < 0.2:
+    pattern = (
+        "EMA20/50 Pullback Breakout" if pullback_breakout
+        else "Strong BTST Close" if close_strength >= 0.7 and latest > float(history["Open"].iloc[-1])
+        else ("Bullish close" if latest > float(history["Open"].iloc[-1]) else "Bearish close")
+    )
+    if body / candle_range < 0.2 and not pullback_breakout:
         pattern = "Indecision / doji"
     target_2pct = latest * 1.02
     stop = max(latest - 1.5 * atr, latest * 0.965)
@@ -229,17 +266,18 @@ def analyse_symbol(symbol):
         "average_volume": int(avg_volume) if pd.notna(avg_volume) else 0,
         "bar_date": bar_date,
         "live_bar": is_live_session,
-        "pattern": "BTST NEXT-OPEN" if score >= 6 else pattern,
+        "pattern": "EMA PULLBACK BTST" if pullback_breakout else ("BTST NEXT-OPEN" if score >= 6 else pattern),
         "candle_pattern": pattern,
-        "chart_pattern": "Strong Closing Breakout" if close_strength >= 0.7 and latest >= five_day_high * 0.99 else pattern,
+        "chart_pattern": "EMA20/50 Pullback Reclaim" if pullback_breakout else ("Strong Closing Breakout" if close_strength >= 0.7 and latest >= five_day_high * 0.99 else pattern),
+        "pullback_breakout": pullback_breakout,
         "score": min(10, max(0, score)),
         "signals": signals,
         "target_2pct": round(target_2pct, 2),
         "target_price": round(target, 2),
         "stop_loss": round(stop, 2),
         "risk_reward": round((target - latest) / max(latest - stop, 0.01), 2),
-        "analysis_side": "Bullish" if latest >= ema20 and score >= 4 else "Mixed",
-        "recommendation": "BTST BUY · SELL NEXT OPEN" if score >= 6 else "WAIT",
+        "analysis_side": "Bullish" if (pullback_breakout or (latest >= ema20 and score >= 4)) else "Mixed",
+        "recommendation": "BTST BUY · SELL NEXT OPEN" if (pullback_breakout or score >= 6) else "WAIT",
         "candles": candles,
     }
 
@@ -343,7 +381,7 @@ def run_scan():
         key=lambda item: (item["score"], item["risk_reward"], item["volume_ratio"]),
         reverse=True,
     )
-    qualified = [item for item in results if item["score"] >= 6 and item["analysis_side"] == "Bullish"]
+    qualified = [item for item in results if (item.get("pullback_breakout") or item["score"] >= 6) and item["analysis_side"] == "Bullish"]
     top_3_picks = (qualified or results)[:3]
     report_results = top_3_picks + [item for item in results[:20] if item not in top_3_picks]
     now_ist = _now_ist()

@@ -297,8 +297,35 @@ def analyze_stock(symbol):
         swing_return = ((curr['Close'] / swing_window['Close'].iloc[0]) - 1) * 100
         positional_return = ((curr['Close'] / positional_window['Close'].iloc[0]) - 1) * 100
 
+        vol_sma20 = df['Volume'].rolling(20).mean()
+        pullback_breakout = False
+        if len(df) >= 55:
+            ema20_1 = float(df['ema20'].iloc[-2])
+            ema50_1 = float(df['ema50'].iloc[-2])
+            ema50_6 = float(df['ema50'].iloc[-7])
+            c1 = float(df['Close'].iloc[-2])
+            h1 = float(df['High'].iloc[-2])
+            l1 = float(df['Low'].iloc[-2])
+            v20_1 = float(vol_sma20.iloc[-2]) if pd.notna(vol_sma20.iloc[-2]) else 0.0
+            max15_2 = float(df['High'].iloc[-17:-2].max()) if len(df) >= 17 else 0.0
+            if all(np.isfinite(x) for x in (ema20_1, ema50_1, ema50_6, c1, h1, l1, v20_1, max15_2)):
+                pullback_breakout = bool(
+                    ema20_1 > ema50_1
+                    and ema50_1 > ema50_6
+                    and c1 >= ema50_1
+                    and c1 < ema20_1
+                    and l1 >= ema50_1 * 0.97
+                    and max15_2 > ema20_1 * 1.03
+                    and c1 >= 20.0
+                    and entry >= 50.0
+                    and v20_1 * c1 >= 10_000_000.0
+                    and h1 * 0.90 <= l1 <= h1 * 0.99
+                    and entry >= h1 * 1.0005
+                    and entry * 0.90 <= l1 < entry * 0.99
+                )
+
         # Institutional Rating
-        score = 0
+        score = 3 if pullback_breakout else 0
         if curr['Close'] > df['ema20'].iloc[-1]: score += 2
         if df['ema20'].iloc[-1] > df['ema50'].iloc[-1]: score += 1
         if vol_ratio > 2.0: score += 2
@@ -353,7 +380,7 @@ def analyze_stock(symbol):
                  {**base_info, "target_price": intra_target, "sl_price": intra_sl, "recommendation": "INTRADAY SELL WATCH", "holding_window": "Intraday", "analysis_side": "Bearish"}
                  if intraday_sell else None)
 
-        swing_buy = (rating >= 4 and swing_return > 0 and curr['Close'] > df['ema20'].iloc[-1]) or bool(base_pattern and base_pattern["breakout"])
+        swing_buy = pullback_breakout or (rating >= 4 and swing_return > 0 and curr['Close'] > df['ema20'].iloc[-1]) or bool(base_pattern and base_pattern["breakout"])
         swing_sell = bear_rating >= 4 and swing_return < 0 and curr['Close'] < df['ema20'].iloc[-1]
         swing = ({**base_info, "recommendation": "SWING BUY WATCH", "holding_window": "Up to 7 trading days", "analysis_side": "Bullish"}
                  if swing_buy else

@@ -321,16 +321,38 @@ private suspend fun runFastOnDeviceBtstScan(
                     val candles = PlaybookScanner.fetchHistoryForPerformance(stock.symbol, 90)
                     done++
                     onProgress(done, universe.size)
-                    if (candles.size < 25) return@async
+                    if (candles.size < 55) return@async
                     val last = candles.last()
                     if (last.close < 50.0) return@async
                     val prev = candles[candles.lastIndex - 1]
-                    val ema20 = candles.takeLast(20).map { it.close }.average()
+                    val ema20Series = computeEmaSeries(candles.map { it.close }, 20)
+                    val ema50Series = computeEmaSeries(candles.map { it.close }, 50)
+                    val ema20 = ema20Series.last()
                     val avgVol = candles.dropLast(1).takeLast(20).map { it.volume.toDouble() }.average().coerceAtLeast(1.0)
+                    val vol20Prev = candles.dropLast(1).takeLast(20).map { it.volume.toDouble() }.average()
                     val volRatio = last.volume / avgVol
                     val chgPct = ((last.close / prev.close) - 1.0) * 100.0
                     val range = (last.high - last.low).coerceAtLeast(0.01)
                     val closeStrength = (last.close - last.low) / range
+
+                    // Exact Chartink EMA 20/50 Pullback Breakout check (+ Rs 50 floor)
+                    val ema20Prev = ema20Series[candles.lastIndex - 1]
+                    val ema50Prev = ema50Series[candles.lastIndex - 1]
+                    val ema50SixAgo = ema50Series[candles.lastIndex - 6]
+                    val max15High2Ago = candles.subList(candles.lastIndex - 16, candles.lastIndex - 1).maxOf { it.high }
+                    val pullbackBreakout = ema20Prev > ema50Prev &&
+                        ema50Prev > ema50SixAgo &&
+                        prev.close >= ema50Prev &&
+                        prev.close < ema20Prev &&
+                        prev.low >= ema50Prev * 0.97 &&
+                        max15High2Ago > ema20Prev * 1.03 &&
+                        prev.close >= 20.0 &&
+                        vol20Prev * prev.close >= 10_000_000.0 &&
+                        prev.low <= prev.high * 0.99 &&
+                        prev.low >= prev.high * 0.90 &&
+                        last.close >= prev.high * 1.0005 &&
+                        prev.low < last.close * 0.99 &&
+                        prev.low >= last.close * 0.90
 
                     // Simple 14-bar RSI
                     val diffs = candles.takeLast(15).zipWithNext { a, b -> b.close - a.close }
@@ -338,8 +360,9 @@ private suspend fun runFastOnDeviceBtstScan(
                     val losses = -diffs.filter { it < 0 }.sum() / 14.0
                     val rsi = if (losses == 0.0) 100.0 else 100.0 - 100.0 / (1.0 + gains / losses)
 
-                    var score = 0
+                    var score = if (pullbackBreakout) 3 else 0
                     val signals = mutableListOf<String>()
+                    if (pullbackBreakout) signals += "EMA20/50 pullback breakout above yesterday's high"
                     if (last.close > ema20) { score += 2; signals += "Above 20-DMA trend" }
                     if (closeStrength >= 0.65 && last.close > last.open) { score += 3; signals += "Strong close near high (${(closeStrength * 100).toInt()}%)" }
                     if (volRatio >= 1.3) { score += 2; signals += "Volume ${String.format(Locale.US, "%.1f", volRatio)}x avg" }
@@ -356,22 +379,22 @@ private suspend fun runFastOnDeviceBtstScan(
                             changePct = chgPct,
                             volumeRatio = volRatio,
                             rsi14 = rsi,
-                            pattern = "BTST NEXT-OPEN",
-                            score = score,
+                            pattern = if (pullbackBreakout) "EMA PULLBACK BTST" else "BTST NEXT-OPEN",
+                            score = score.coerceAtMost(10),
                             signals = signals,
                             target2Pct = last.close * 1.02,
                             stopLoss = sl,
                             riskReward = (target - last.close) / (last.close - sl),
-                            recommendation = if (score >= 6) "BTST BUY · SELL NEXT OPEN" else "WATCH",
+                            recommendation = if (pullbackBreakout || score >= 6) "BTST BUY · SELL NEXT OPEN" else "WATCH",
                             sector = stock.sector,
                             barDate = dateFmt.format(Date(last.time)),
                             targetPrice = target,
                             ema20 = ema20,
                             tradedVolume = last.volume,
                             averageVolume = avgVol.toLong(),
-                            candlePattern = if (closeStrength >= 0.7) "Strong BTST Close" else "Bullish Candle",
-                            chartPattern = "On-Device 3:15 BTST",
-                            analysisSide = if (score >= 5) "Bullish" else "Mixed",
+                            candlePattern = if (pullbackBreakout) "EMA20/50 Pullback Breakout" else if (closeStrength >= 0.7) "Strong BTST Close" else "Bullish Candle",
+                            chartPattern = if (pullbackBreakout) "EMA20/50 Pullback Reclaim" else "On-Device 3:15 BTST",
+                            analysisSide = if (pullbackBreakout || score >= 5) "Bullish" else "Mixed",
                             candles = candles.takeLast(25)
                         )
                     )
@@ -380,4 +403,16 @@ private suspend fun runFastOnDeviceBtstScan(
         }
     }
     items.sortedByDescending { it.score }
+}
+
+private fun computeEmaSeries(values: List<Double>, period: Int): List<Double> {
+    if (values.isEmpty()) return emptyList()
+    val alpha = 2.0 / (period + 1)
+    val result = MutableList(values.size) { values.first() }
+    var ema = values.take(period.coerceAtMost(values.size)).average()
+    for (i in values.indices) {
+        ema = if (i < period) values.take(i + 1).average() else values[i] * alpha + ema * (1.0 - alpha)
+        result[i] = ema
+    }
+    return result
 }

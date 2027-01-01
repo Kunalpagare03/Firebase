@@ -171,3 +171,37 @@ def test_stock_scanner_excludes_stocks_below_50_rupees(monkeypatch):
     monkeypatch.setattr("stock_scanner.yf.Ticker", lambda symbol: FakeTicker())
 
     assert analyse_symbol("PENNY.NS") is None
+
+
+def test_stock_scanner_detects_chartink_ema_pullback_breakout(monkeypatch):
+    dates = pd.date_range(end="2026-12-31", periods=70, freq="D")
+    # Uptrend above rising EMA50, peak > 3% above EMA20 around bar -5, shallow pullback between EMA50 and EMA20 at bar -2, then close above prior high today
+    closes = [100.0 + i * 0.45 for i in range(60)]
+    closes += [128.0, 130.0, 133.5, 136.0, 135.0, 132.0, 129.0, 127.0, 126.2, 131.5]
+    highs = [c + 1.4 for c in closes]
+    lows = [c - 1.2 for c in closes]
+    highs[-5] = 142.0  # 2 days ago max(15, high) well above 1.03 * ema20
+    highs[-2] = 128.5
+    lows[-2] = 125.0   # 0.90*h1 <= l1 <= 0.99*h1, and l1 >= 0.97*ema50
+    closes[-2] = 126.2  # >= ema50 and < ema20
+    closes[-1] = 131.5  # >= h1 * 1.0005, l1 < 0.99*c0 and >= 0.90*c0
+    history = pd.DataFrame({
+        "Open": [c - 0.5 for c in closes],
+        "High": highs,
+        "Low": lows,
+        "Close": closes,
+        "Volume": [100000] * 70,
+    }, index=dates)
+
+    class FakeTicker:
+        def history(self, **kwargs):
+            return history
+
+    monkeypatch.setattr("stock_scanner.yf.Ticker", lambda symbol: FakeTicker())
+
+    row = analyse_symbol("RELIANCE.NS")
+
+    assert row is not None
+    assert row["pullback_breakout"] is True
+    assert row["pattern"] == "EMA PULLBACK BTST"
+    assert row["recommendation"] == "BTST BUY · SELL NEXT OPEN"

@@ -52,6 +52,7 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
     var onDevicePicks by remember { mutableStateOf<List<StockScanItem>>(emptyList()) }
     var isOnDeviceScanning by remember { mutableStateOf(false) }
     var onDeviceProgress by remember { mutableStateOf("") }
+    var scanUniverseLimit by remember { mutableIntStateOf(0) } // 0 = Nifty 500 (Full), 100 = Nifty 100 (Fast)
     var selectedInspectStock by remember { mutableStateOf<StockScanItem?>(null) }
     var actionNote by remember { mutableStateOf<String?>(null) }
 
@@ -191,6 +192,16 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
                     }
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(0 to "Nifty 500 (Full)", 100 to "Nifty 100 (Fast)").forEach { (limit, label) ->
+                            FilterChip(
+                                selected = scanUniverseLimit == limit,
+                                onClick = { if (!isOnDeviceScanning) scanUniverseLimit = limit },
+                                label = { Text(label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
                                 if (!isTriggering && !scanStatus.isScanning) {
@@ -201,14 +212,15 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
                                 if (!isOnDeviceScanning) {
                                     scope.launch {
                                         isOnDeviceScanning = true
-                                        onDeviceProgress = "Scanning Nifty 50 BTST leaders…"
+                                        val univLabel = if (scanUniverseLimit == 0) "Nifty 500" else "Nifty 100"
+                                        onDeviceProgress = "Scanning $univLabel BTST leaders…"
                                         try {
-                                            val scanned = runFastOnDeviceBtstScan(context) { done, total ->
-                                                onDeviceProgress = "Scanning Nifty 50 ($done/$total)…"
+                                            val scanned = runFastOnDeviceBtstScan(context, scanUniverseLimit) { done, total ->
+                                                onDeviceProgress = "Scanning $univLabel ($done/$total)…"
                                             }
                                             if (scanned.isNotEmpty()) {
                                                 onDevicePicks = scanned
-                                                actionNote = "On-device scan complete (${scanned.size} stocks evaluated)."
+                                                actionNote = "On-device $univLabel scan complete (${scanned.size} stocks evaluated)."
                                             }
                                         } catch (e: Exception) {
                                             actionNote = "Fast scan error: ${e.localizedMessage ?: "network error"}"
@@ -284,9 +296,9 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
                         onClick = {
                             val plan = buildString {
                                 appendLine("BTST #${pick.rank}: ${pick.symbol.removeSuffix(".NS")} (${pick.sector})")
-                                appendLine("Buy / Entry: ${pick.entryZone} (CMP ₹${String.format(Locale.US, "%.2f", pick.currentPrice)})")
-                                appendLine("Sell Next Open / T1: ₹${String.format(Locale.US, "%.2f", pick.target1)} (+${String.format(Locale.US, "%.1f", pick.target1Pct)}%) | T2: ₹${String.format(Locale.US, "%.2f", pick.target2)}")
-                                appendLine("Stop Loss: ₹${String.format(Locale.US, "%.2f", pick.stopLoss)} (-${String.format(Locale.US, "%.1f", pick.stopLossPct)}%) · R:R ${pick.riskRewardRatio}")
+                                appendLine("Action: Buy near 3:15 PM / Close (1/3 Capital Allocation) → Sell at Next 09:15 AM Market Open")
+                                appendLine("Entry Zone: ${pick.entryZone} (CMP ₹${String.format(Locale.US, "%.2f", pick.currentPrice)})")
+                                appendLine("Ref Target 1: ₹${String.format(Locale.US, "%.2f", pick.target1)} (+${String.format(Locale.US, "%.1f", pick.target1Pct)}%) | SL: ₹${String.format(Locale.US, "%.2f", pick.stopLoss)} (-${String.format(Locale.US, "%.1f", pick.stopLossPct)}%)")
                                 appendLine("Score: ${pick.aiConvictionScore}/100 · ${pick.setupType}")
                             }.trim()
                             clipboard.setText(AnnotatedString(plan))
@@ -307,15 +319,16 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
 
 private suspend fun runFastOnDeviceBtstScan(
     context: android.content.Context,
+    universeLimit: Int = 0,
     onProgress: (Int, Int) -> Unit
 ): List<StockScanItem> = withContext(Dispatchers.IO) {
-    val universe = StockUniverseProvider.loadScannerUniverseAsync(context, 50)
+    val universe = StockUniverseProvider.loadScannerUniverseAsync(context, universeLimit)
     val items = Collections.synchronizedList(mutableListOf<StockScanItem>())
     var done = 0
     val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
     coroutineScope {
-        universe.chunked(10).forEach { batch ->
+        universe.chunked(12).forEach { batch ->
             batch.map { stock ->
                 async {
                     val candles = PlaybookScanner.fetchHistoryForPerformance(stock.symbol, 90)
@@ -402,7 +415,12 @@ private suspend fun runFastOnDeviceBtstScan(
             }.awaitAll()
         }
     }
-    items.sortedByDescending { it.score }
+    items.sortedWith(
+        compareByDescending<StockScanItem> { it.score }
+            .thenByDescending { it.candlePattern.contains("Pullback", ignoreCase = true) }
+            .thenByDescending { it.volumeRatio }
+            .thenByDescending { it.riskReward }
+    )
 }
 
 private fun computeEmaSeries(values: List<Double>, period: Int): List<Double> {

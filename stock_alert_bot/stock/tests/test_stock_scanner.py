@@ -4,7 +4,7 @@ from io import StringIO
 import pandas as pd
 
 from scanners.chartlink_scanner import run_chartlink_scanner
-from stock_scanner import _scan_session_label, analyse_symbol, fetch_screener_symbols
+from stock_scanner import _scan_session_label, analyse_symbol, fetch_screener_symbols, load_nifty500_symbols
 from live_stock_scanner import analyze_candle_and_chart, analyze_stock, build_sectioned_report
 
 
@@ -205,3 +205,11 @@ def test_stock_scanner_detects_chartink_ema_pullback_breakout(monkeypatch):
     assert row["pullback_breakout"] is True
     assert row["pattern"] == "EMA PULLBACK BTST"
     assert row["recommendation"] == "BTST BUY · SELL NEXT OPEN"
+
+
+def test_load_nifty500_symbols_reads_asset_universe():
+    symbols = load_nifty500_symbols()
+
+    assert len(symbols) >= 400
+    assert "RELIANCE.NS" in symbols
+    assert "TATAMOTORS.NS" not in symbols

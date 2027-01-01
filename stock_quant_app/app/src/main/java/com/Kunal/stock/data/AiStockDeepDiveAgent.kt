@@ -52,44 +52,25 @@ object AiStockDeepDiveAgent {
                 val price = if (item.close > 0.0) item.close else item.entry
                 if (!price.isFinite() || price < 50.0 || item.symbol.isBlank()) return@mapNotNull null
 
-                // 1. Momentum & Trend Score (0-25)
-                var trendScore = 10
-                if (item.changePct in 0.5..6.0) trendScore += 8
-                else if (item.changePct > 6.0) trendScore += 4 // slightly overextended
-                if (item.baseBreakout) trendScore += 5
-                if (item.score >= 4) trendScore += 2
+                val isPullback = item.candlePattern.contains("Pullback", ignoreCase = true) ||
+                    item.chartPattern.contains("Pullback", ignoreCase = true) ||
+                    item.pattern.contains("PULLBACK", ignoreCase = true)
 
-                // 2. Volume & Institutional Accumulation Score (0-25)
+                // Method #1 Score-First alignment: anchor on scanner score (0-10, includes +3 pullback bonus)
+                // then refine with volume, RSI sweet-spot, and R:R structure.
+                val rawScanScore = item.score.coerceIn(0, 10)
                 val volRatio = if (item.volumeRatio > 0.0 && item.volumeRatio.isFinite()) item.volumeRatio else 1.2
-                val volScore = when {
-                    volRatio >= 2.5 -> 25
-                    volRatio >= 1.8 -> 21
-                    volRatio >= 1.3 -> 17
-                    volRatio >= 1.0 -> 12
-                    else -> 8
-                }
-
-                // 3. RSI Quality Score (0-25) - sweet spot 52 to 68
                 val rsi = if (item.rsi14 > 0.0 && item.rsi14.isFinite()) item.rsi14 else 58.0
-                val rsiScore = when {
-                    rsi in 54.0..66.0 -> 25 // Golden sweet spot
-                    rsi in 48.0..54.0 -> 20 // Rebounding from pullback
-                    rsi in 66.0..72.0 -> 18 // Strong momentum
-                    rsi > 72.0 -> 10       // Overbought risk
-                    else -> 12
-                }
+                val rr = if (item.riskReward > 0.0 && item.riskReward.isFinite()) item.riskReward else 2.0
 
-                // 4. Risk:Reward & Structure Score (0-25)
-                val rr = if (item.riskReward > 0.0 && item.riskReward.isFinite()) item.riskReward else 2.5
-                val rrScore = when {
-                    rr >= 3.0 -> 25
-                    rr >= 2.2 -> 20
-                    rr >= 1.8 -> 16
-                    else -> 10
-                }
-
-                val totalScore = min(98, max(60, trendScore + volScore + rsiScore + rrScore))
-                val winProb = min(93, max(72, (totalScore * 0.94).roundToInt()))
+                val bonusPts = (
+                    (if (isPullback) 6 else 0) +
+                        (if (volRatio >= 2.0) 8 else if (volRatio >= 1.4) 5 else 2) +
+                        (if (rsi in 50.0..68.0) 6 else if (rsi in 45.0..72.0) 3 else 0) +
+                        (if (rr >= 2.0) 5 else if (rr >= 1.5) 3 else 1)
+                    )
+                val totalScore = min(98, max(55, rawScanScore * 7 + bonusPts))
+                val winProb = min(92, max(52, 48 + rawScanScore * 3 + (if (isPullback) 3 else 0)))
 
                 // Calculate targets and stop losses safely
                 val slPct = if (item.stopLoss > 0.0 && price > item.stopLoss) {
@@ -134,9 +115,11 @@ object AiStockDeepDiveAgent {
                 val entryZoneStr = "₹${String.format(Locale.US, "%.1f", entryLow)} - ₹${String.format(Locale.US, "%.1f", entryHigh)}"
 
                 val holdingPeriod = when {
+                    item.pattern.contains("BTST", ignoreCase = true) ||
+                        item.recommendation.contains("NEXT OPEN", ignoreCase = true) -> "Next 09:15 AM Open"
                     item.recommendation.contains("INTRADAY", ignoreCase = true) -> "Intraday / 1 Session"
                     item.recommendation.contains("POSITIONAL", ignoreCase = true) -> "7 - 21 Sessions"
-                    else -> "3 - 8 Sessions"
+                    else -> "Next 09:15 AM Open"
                 }
 
                 AiDeepDivePick(
@@ -161,19 +144,31 @@ object AiStockDeepDiveAgent {
                     volumeSurge = "${String.format(Locale.US, "%.1f", volRatio)}x Avg Vol",
                     rsi14 = rsi,
                     institutionalCatalysts = catalysts,
-                    executionAction = if (item.changePct > 4.5) "BUY ON MINOR PULLBACK" else "MARKET BUY / ACCUMULATE"
+                    executionAction = if (item.pattern.contains("BTST", ignoreCase = true) ||
+                        item.recommendation.contains("NEXT OPEN", ignoreCase = true)
+                    ) {
+                        "BUY NEAR CLOSE · SELL 09:15 OPEN"
+                    } else if (item.changePct > 4.5) {
+                        "BUY ON MINOR PULLBACK"
+                    } else {
+                        "MARKET BUY / SELL 09:15 OPEN"
+                    }
                 )
             } catch (e: Exception) {
                 null
             }
         }
 
-        // Distinct by symbol to prevent any duplicate stock entries, then rank
+        // Method #1 ranking: total score first, then pullback confluence tie-break & volume surge
+        val sourceBySym = items.associateBy { it.symbol.uppercase() }
         return scoredPicks
             .distinctBy { it.symbol }
-            .sortedWith(compareByDescending<AiDeepDivePick> { it.aiConvictionScore }
-                .thenByDescending { it.winProbabilityPct }
-                .thenByDescending { it.changePct })
+            .sortedWith(
+                compareByDescending<AiDeepDivePick> { sourceBySym[it.symbol.uppercase()]?.score ?: 0 }
+                    .thenByDescending { it.setupType.contains("Pullback", ignoreCase = true) }
+                    .thenByDescending { sourceBySym[it.symbol.uppercase()]?.volumeRatio ?: 0.0 }
+                    .thenByDescending { it.aiConvictionScore }
+            )
             .take(maxPicks)
             .mapIndexed { index, pick -> pick.copy(rank = index + 1) }
     }

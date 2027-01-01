@@ -59,7 +59,29 @@ FALLBACK_SYMBOLS = [
     "LUPIN.NS", "MAXHEALTH.NS", "APOLLOTYRE.NS", "MOTHERSON.NS", "BHARATFORG.NS",
 ]
 MIN_CANDIDATES = 75
-MAX_CANDIDATES = 100
+MAX_CANDIDATES = 550
+NIFTY_UNIVERSES_JSON = ROOT.parent.parent / "stock_quant_app" / "app" / "src" / "main" / "assets" / "nifty_index_universes.json"
+
+
+def load_nifty500_symbols():
+    """Load Nifty 500 NSE symbols from the Android app universe asset when present."""
+    if not NIFTY_UNIVERSES_JSON.exists():
+        return list(FALLBACK_SYMBOLS)
+    try:
+        data = json.loads(NIFTY_UNIVERSES_JSON.read_text(encoding="utf-8"))
+        symbols = []
+        for entry in data.get("nifty500", []):
+            raw = str(entry.get("symbol", "")).strip().upper()
+            if not raw:
+                continue
+            if raw == "TATAMOTORS":
+                raw = "TMPV"
+            norm = _normalise_symbol(raw)
+            if norm:
+                symbols.append(norm)
+        return list(dict.fromkeys(symbols)) or list(FALLBACK_SYMBOLS)
+    except Exception:
+        return list(FALLBACK_SYMBOLS)
 
 
 def _normalise_symbol(value):
@@ -355,30 +377,39 @@ def run_scan():
             sources.setdefault("_errors", []).append(f"{name}: {error}")
     configured = os.environ.get("STOCK_SYMBOLS", "")
     symbols.update(_normalise_symbol(item) for item in configured.split(",") if item.strip())
-    fallback_index = 0
-    while len(symbols) < MIN_CANDIDATES and fallback_index < len(FALLBACK_SYMBOLS):
-        symbols.add(FALLBACK_SYMBOLS[fallback_index])
-        fallback_index += 1
-    if len(symbols) > MAX_CANDIDATES:
-        symbols = set(sorted(symbols)[:MAX_CANDIDATES])
+    universe_symbols = load_nifty500_symbols()
+    if len(symbols) < MAX_CANDIDATES:
+        for sym in universe_symbols:
+            symbols.add(sym)
+            if sym not in sources:
+                sources[sym] = ["nifty500"]
+            if len(symbols) >= MAX_CANDIDATES:
+                break
     if not symbols:
-        symbols.update(FALLBACK_SYMBOLS)
+        symbols.update(universe_symbols)
     results = []
     scan_symbols = sorted(symbol for symbol in symbols if symbol)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
         future_map = {executor.submit(analyse_symbol, sym): sym for sym in scan_symbols}
         for future in concurrent.futures.as_completed(future_map):
             sym = future_map[future]
             try:
                 result = future.result()
                 if result:
-                    result["screeners"] = sources.get(sym, ["btst_universe"])
+                    result["screeners"] = sources.get(sym, ["nifty500"])
                     results.append(result)
             except Exception as error:
                 sources.setdefault("_errors", []).append(f"{sym}: {error}")
 
+    # Method #1 combined ranking (highest 2-yr backtest profit factor & return):
+    # total score (with +3 pullback bonus) -> pullback breakout tie-break -> volume ratio -> R:R
     results.sort(
-        key=lambda item: (item["score"], item["risk_reward"], item["volume_ratio"]),
+        key=lambda item: (
+            item["score"],
+            bool(item.get("pullback_breakout")),
+            item["volume_ratio"],
+            item["risk_reward"],
+        ),
         reverse=True,
     )
     qualified = [item for item in results if (item.get("pullback_breakout") or item["score"] >= 6) and item["analysis_side"] == "Bullish"]
@@ -391,7 +422,7 @@ def run_scan():
         "timestamp": now_ist.strftime("%d-%m-%Y %H:%M:%S"),
         "scan_session": scan_session,
         "scan_time_ist": now_ist.strftime("%d %b %Y, %I:%M %p IST"),
-        "next_open_strategy": "Buy near 3:15 PM close or review by 11:00 PM; sell on next market open gap-up or target.",
+        "next_open_strategy": "Buy near 3:15 PM close (or review at 4:00 PM / 11:00 PM); divide capital in 3 parts & sell at Next Market Open (09:15 AM).",
         "target": "Next-Open / BTST top 3 focus (not guaranteed)",
         "screeners": SCREENER_URLS,
         "errors": sources.get("_errors", []),

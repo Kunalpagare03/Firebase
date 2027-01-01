@@ -81,7 +81,7 @@ fun LoginScreen(onLoginSuccess: () -> Unit) {
                     Box(contentAlignment = Alignment.Center) {
                         androidx.compose.foundation.Image(
                             painter = painterResource(id = com.Kunal.stock.R.drawable.ic_stock_pulse),
-                            contentDescription = "Kunal Analysis logo",
+                            contentDescription = "Kunal Market Scanner logo",
                             modifier = Modifier.size(48.dp)
                         )
                     }
@@ -90,13 +90,18 @@ fun LoginScreen(onLoginSuccess: () -> Unit) {
                 Spacer(modifier = Modifier.height(16.dp))
 
                 Text(
-                    text = "Kunal Analysis",
+                    text = "Kunal Market Scanner",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.ExtraBold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Institutional Sentiment & Screener",
+                    text = "Unified Market Scanner",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Sign in with your registered Firebase email and password.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

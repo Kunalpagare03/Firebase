@@ -539,6 +539,21 @@ def run_live_scan(user_id=None):
             "candles": item.get("candles", []),
         }
     mobile_results = to_native_values([mobile_row(item) for item in intra_list + swing_list + pos_list + watch_list])
+    bullish_ranked = sorted(
+        [row for row in mobile_results if row.get("analysis_side") == "Bullish"],
+        key=lambda r: (r.get("score", 0), r.get("risk_reward", 0), r.get("volume_ratio", 0)),
+        reverse=True,
+    )
+    top_3_picks = bullish_ranked[:3]
+    now_ist = _now_ist()
+    scan_session = "3:15 PM Pre-Close BTST Scan" if now_ist.time() < dt_time(15, 35) else "Evening / Live BTST Scan"
+    latest_payload = {
+        "timestamp": new_report["timestamp"],
+        "scan_session": scan_session,
+        "scan_time_ist": now_ist.strftime("%d %b %Y, %I:%M %p IST"),
+        "top_3_picks": top_3_picks,
+        "results": mobile_results,
+    }
 
     report_dir = os.path.join(os.path.dirname(__file__), "reports")
     os.makedirs(report_dir, exist_ok=True)
@@ -552,7 +567,7 @@ def run_live_scan(user_id=None):
     try:
         if user_id:
             _publish_scan_doc(db, user_id, "comprehensive", new_report)
-            _publish_scan_doc(db, user_id, "latest", {"timestamp": new_report["timestamp"], "results": mobile_results})
+            _publish_scan_doc(db, user_id, "latest", latest_payload)
             print(f"User scan published privately for {user_id}.")
         else:
             current_latest_snap = db.collection("stock_scans").document("comprehensive").get(retry=None, timeout=8)
@@ -566,7 +581,7 @@ def run_live_scan(user_id=None):
                 db.collection("stock_scans").document("history_1").set(current_latest, retry=None, timeout=8)
 
             sync_to_firestore("stock_scans", "comprehensive", new_report)
-            sync_to_firestore("stock_scans", "latest", {"timestamp": new_report["timestamp"], "results": mobile_results})
+            sync_to_firestore("stock_scans", "latest", latest_payload)
             print("Rotation Complete: Latest, History_1, History_2 updated.")
     except Exception as e:
         publish_ok = False
@@ -574,7 +589,7 @@ def run_live_scan(user_id=None):
         if not user_id:
             try:
                 sync_to_firestore("stock_scans", "comprehensive", new_report)
-                sync_to_firestore("stock_scans", "latest", {"timestamp": new_report["timestamp"], "results": mobile_results})
+                sync_to_firestore("stock_scans", "latest", latest_payload)
             except Exception as retry_error:
                 print(f"Fallback report publication failed: {retry_error}")
                 publish_ok = False

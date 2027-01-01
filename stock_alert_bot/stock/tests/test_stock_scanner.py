@@ -1,9 +1,10 @@
+from datetime import datetime, timezone, timedelta
 from io import StringIO
 
 import pandas as pd
 
 from scanners.chartlink_scanner import run_chartlink_scanner
-from stock_scanner import analyse_symbol, fetch_screener_symbols
+from stock_scanner import _scan_session_label, analyse_symbol, fetch_screener_symbols
 from live_stock_scanner import analyze_candle_and_chart, analyze_stock, build_sectioned_report
 
 
@@ -146,3 +147,7 @@ def test_stock_scanner_analyse_symbol_emits_bar_date_and_candles(monkeypatch):
     assert row["stop_loss"] < row["close"]
     assert row["ema20"] > 0
     assert len(row["candles"]) == 25
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    assert "3:15 PM" in _scan_session_label(datetime(2026, 12, 31, 15, 15, tzinfo=ist))
+    assert "Evening" in _scan_session_label(datetime(2026, 12, 31, 16, 5, tzinfo=ist))

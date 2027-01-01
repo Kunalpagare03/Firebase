@@ -55,7 +55,7 @@ fun BacktestScreen(
     var activeTab by remember { mutableIntStateOf(0) } // 0: Strategy Specs, 1: Trade Log
     var showStockSearchModal by remember { mutableStateOf(false) }
 
-    // --- Stock Universe Explorer Dialog (5,229 Stocks across 34 Sectors) ---
+    // --- Current Nifty 500 constituent explorer ---
     if (showStockSearchModal) {
         AlertDialog(
             onDismissRequest = { showStockSearchModal = false },
@@ -72,7 +72,7 @@ fun BacktestScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "5,229 Equities • 34 Sectors from Master List",
+                            text = "Current Nifty 500 constituents",
                             style = MaterialTheme.typography.labelSmall,
                             color = ElectricBlue
                         )
@@ -340,7 +340,7 @@ fun BacktestScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "5,229 Stocks • 34 Sectors from Excel",
+                            text = "Current Nifty 500 constituents",
                             style = MaterialTheme.typography.labelSmall,
                             color = ElectricBlue
                         )
@@ -1202,6 +1202,43 @@ fun FullStrategyBlueprintCard(blueprint: StrategyBlueprint) {
                     MetricPill("Indicator", ind)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MetricCard(
+    title: String,
+    value: String,
+    subtitle: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold, color = valueColor)
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun MetricPill(label: String, value: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+            Text(label, fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(value, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         }
     }
 }

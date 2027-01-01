@@ -232,6 +232,13 @@ data class ScanStatus(
     val startTime: String = ""
 )
 
+data class ScanSessionMeta(
+    val scanSession: String = "Evening / 3:15 PM BTST Scan",
+    val scanTimeIst: String = "",
+    val nextOpenStrategy: String = "Buy near 3:15 PM close or review by 11:00 PM; sell at next market open or target.",
+    val top3Symbols: List<String> = emptyList()
+)
+
 
 data class LiveQuote(
     val spotPrice: Double = 0.0,

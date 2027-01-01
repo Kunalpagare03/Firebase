@@ -1,10 +1,11 @@
-"""After-market stock scanner for the configured Chartink screeners."""
+"""After-market & 3:15 PM BTST stock scanner selecting the Top 3 next-open picks."""
 
+import concurrent.futures
 import json
 import os
 import re
 import webbrowser
-from datetime import datetime
+from datetime import datetime, time as dt_time, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from html import escape
@@ -15,6 +16,19 @@ import yfinance as yf
 
 from scanners.chartlink_scanner import fetch_chartink_symbols
 from utils.firebase_sync import sync_to_firestore
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _now_ist():
+    return datetime.now(IST)
+
+
+def _scan_session_label(now_ist=None):
+    now = now_ist or _now_ist()
+    if now.time() < dt_time(15, 35):
+        return "3:15 PM Pre-Close BTST Scan"
+    return "Evening EOD BTST Scan"
 
 
 ROOT = Path(__file__).resolve().parent
@@ -39,9 +53,13 @@ FALLBACK_SYMBOLS = [
     "BANDHANBNK.NS", "IDFCFIRSTB.NS", "FEDERALBNK.NS", "AUROPHARMA.NS", "TORNTPHARM.NS",
     "BIOCON.NS", "ZYDUSLIFE.NS", "GODREJCP.NS", "DABUR.NS", "BRITANNIA.NS",
     "HEROMOTOCO.NS", "TVSMOTOR.NS", "ASHOKLEY.NS", "CUMMINSIND.NS", "INDIGO.NS",
+    "BAJFINANCE.NS", "BAJAJFINSV.NS", "CHOLAFIN.NS", "SHRIRAMFIN.NS", "RECLTD.NS",
+    "PFC.NS", "ADANIPORTS.NS", "ADANIPOWER.NS", "TATAPOWER.NS", "CGPOWER.NS",
+    "HAVELLS.NS", "VOLTAS.NS", "PIDILITIND.NS", "GRASIM.NS", "DIVISLAB.NS",
+    "LUPIN.NS", "MAXHEALTH.NS", "APOLLOTYRE.NS", "MOTHERSON.NS", "BHARATFORG.NS",
 ]
-MIN_CANDIDATES = 40
-MAX_CANDIDATES = 60
+MIN_CANDIDATES = 75
+MAX_CANDIDATES = 100
 
 
 def _normalise_symbol(value):
@@ -123,10 +141,23 @@ def analyse_symbol(symbol):
     volume = volume.loc[history.index]
     latest = float(close.iloc[-1])
     previous = float(close.iloc[-2])
+    bar_high = float(history["High"].iloc[-1])
+    bar_low = float(history["Low"].iloc[-1])
     sma20 = float(close.rolling(20).mean().iloc[-1])
     sma50 = float(close.rolling(50).mean().iloc[-1])
-    avg_volume = float(volume.rolling(20).mean().iloc[-1])
-    volume_ratio = float(volume.iloc[-1] / avg_volume) if avg_volume else 0
+    avg_volume = float(volume.iloc[:-1].rolling(20).mean().iloc[-1]) if len(volume) > 21 else float(volume.rolling(20).mean().iloc[-1])
+    now_ist = _now_ist()
+    row_date = pd.Timestamp(history.index[-1]).date()
+    is_live_session = (
+        row_date == now_ist.date()
+        and now_ist.weekday() < 5
+        and dt_time(9, 15) <= now_ist.time() < dt_time(15, 30)
+    )
+    if is_live_session and avg_volume > 0:
+        elapsed = max(0.10, min(1.0, ((now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)) / 375))
+        volume_ratio = float(volume.iloc[-1] / (avg_volume * elapsed))
+    else:
+        volume_ratio = float(volume.iloc[-1] / avg_volume) if avg_volume else 0
     true_range = pd.concat([
         history["High"] - history["Low"],
         (history["High"] - history["Close"].shift()).abs(),
@@ -136,32 +167,39 @@ def analyse_symbol(symbol):
     five_day_high = float(close.tail(5).max())
     twenty_day_high = float(close.tail(20).max())
     body = abs(float(history["Close"].iloc[-1] - history["Open"].iloc[-1]))
-    candle_range = max(float(history["High"].iloc[-1] - history["Low"].iloc[-1]), 0.01)
+    candle_range = max(bar_high - bar_low, 0.01)
+    close_strength = (latest - bar_low) / candle_range
     change_pct = (latest / previous - 1) * 100 if previous else 0
     ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
     score = 0
     signals = []
     if latest > sma20 > sma50:
-        score += 2; signals.append("above rising SMA20/SMA50")
+        score += 2; signals.append("Above rising SMA20/SMA50")
+    if latest > ema20:
+        score += 1; signals.append("Above EMA20 trend")
+    if close_strength >= 0.65 and float(history["Close"].iloc[-1]) > float(history["Open"].iloc[-1]):
+        score += 2; signals.append(f"Strong close near high ({close_strength * 100:.0f}% range)")
+    if 0.5 <= change_pct <= 6.0:
+        score += 1; signals.append(f"Controlled +{change_pct:.1f}% move (not exhausted)")
     if latest > five_day_high * 0.995:
-        score += 1; signals.append("near 5-day high")
+        score += 1; signals.append("Near 5-day high")
     if latest >= twenty_day_high * 0.995:
         score += 1; signals.append("20-day breakout pressure")
-    if volume_ratio >= 1.5:
-        score += 2; signals.append(f"volume {volume_ratio:.1f}x average")
+    if volume_ratio >= 1.4:
+        score += 2; signals.append(f"Volume {volume_ratio:.1f}x average")
     rsi_val = _rsi(close)
-    if 45 <= rsi_val <= 72:
-        score += 1; signals.append(f"RSI {rsi_val:.0f} healthy")
+    if 50 <= rsi_val <= 70:
+        score += 1; signals.append(f"RSI {rsi_val:.0f} BTST sweet spot")
     if latest < sma20:
-        score -= 2; signals.append("below SMA20")
+        score -= 2; signals.append("Below SMA20")
     if volume_ratio < 0.7:
-        score -= 1; signals.append("weak volume")
-    pattern = "Bullish close" if float(history["Close"].iloc[-1]) > float(history["Open"].iloc[-1]) else "Bearish close"
+        score -= 1; signals.append("Weak volume")
+    pattern = "Strong BTST Close" if close_strength >= 0.7 and latest > float(history["Open"].iloc[-1]) else ("Bullish close" if latest > float(history["Open"].iloc[-1]) else "Bearish close")
     if body / candle_range < 0.2:
         pattern = "Indecision / doji"
     target_2pct = latest * 1.02
-    stop = max(latest - 1.5 * atr, latest * 0.96)
-    target = max(latest * 1.03, latest + 2.0 * atr)
+    stop = max(latest - 1.5 * atr, latest * 0.965)
+    target = max(latest * 1.03, latest + 1.8 * atr)
     bar_date = pd.Timestamp(history.index[-1]).strftime("%Y-%m-%d")
     candles = [
         {
@@ -188,16 +226,18 @@ def analyse_symbol(symbol):
         "traded_volume": int(volume.iloc[-1]) if pd.notna(volume.iloc[-1]) else 0,
         "average_volume": int(avg_volume) if pd.notna(avg_volume) else 0,
         "bar_date": bar_date,
-        "live_bar": False,
-        "pattern": pattern,
-        "score": score,
+        "live_bar": is_live_session,
+        "pattern": "BTST NEXT-OPEN" if score >= 6 else pattern,
+        "candle_pattern": pattern,
+        "chart_pattern": "Strong Closing Breakout" if close_strength >= 0.7 and latest >= five_day_high * 0.99 else pattern,
+        "score": min(10, max(0, score)),
         "signals": signals,
         "target_2pct": round(target_2pct, 2),
         "target_price": round(target, 2),
         "stop_loss": round(stop, 2),
         "risk_reward": round((target - latest) / max(latest - stop, 0.01), 2),
-        "analysis_side": "Bullish" if latest >= ema20 and score >= 3 else "Mixed",
-        "recommendation": "SWING BUY WATCH" if score >= 4 else "WAIT",
+        "analysis_side": "Bullish" if latest >= ema20 and score >= 4 else "Mixed",
+        "recommendation": "BTST BUY · SELL NEXT OPEN" if score >= 6 else "WAIT",
         "candles": candles,
     }
 
@@ -284,34 +324,46 @@ def run_scan():
     if not symbols:
         symbols.update(FALLBACK_SYMBOLS)
     results = []
-    for symbol in sorted(symbol for symbol in symbols if symbol):
-        try:
-            result = analyse_symbol(symbol)
-            if result:
-                result["screeners"] = sources.get(symbol, ["fallback"])
-                results.append(result)
-        except Exception as error:
-            sources.setdefault("_errors", []).append(f"{symbol}: {error}")
+    scan_symbols = sorted(symbol for symbol in symbols if symbol)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+        future_map = {executor.submit(analyse_symbol, sym): sym for sym in scan_symbols}
+        for future in concurrent.futures.as_completed(future_map):
+            sym = future_map[future]
+            try:
+                result = future.result()
+                if result:
+                    result["screeners"] = sources.get(sym, ["btst_universe"])
+                    results.append(result)
+            except Exception as error:
+                sources.setdefault("_errors", []).append(f"{sym}: {error}")
+
     results.sort(
         key=lambda item: (item["score"], item["risk_reward"], item["volume_ratio"]),
         reverse=True,
     )
-    top_candidates = results[:3]
-    top_setups = [item for item in results if item["score"] >= 4][:3]
-    report_results = results[:50]
+    qualified = [item for item in results if item["score"] >= 6 and item["analysis_side"] == "Bullish"]
+    top_3_picks = (qualified or results)[:3]
+    report_results = top_3_picks + [item for item in results[:20] if item not in top_3_picks]
+    now_ist = _now_ist()
+    scan_session = _scan_session_label(now_ist)
     report = {
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
-        "target": "2% objective, not guaranteed",
+        "generated_at": now_ist.isoformat(timespec="seconds"),
+        "timestamp": now_ist.strftime("%d-%m-%Y %H:%M:%S"),
+        "scan_session": scan_session,
+        "scan_time_ist": now_ist.strftime("%d %b %Y, %I:%M %p IST"),
+        "next_open_strategy": "Buy near 3:15 PM close or review by 11:00 PM; sell on next market open gap-up or target.",
+        "target": "Next-Open / BTST top 3 focus (not guaranteed)",
         "screeners": SCREENER_URLS,
         "errors": sources.get("_errors", []),
         "evaluated_count": len(results),
-        "candidate_count": len(report_results),
-        "top_candidates": top_candidates,
-        "top_setups": top_setups,
+        "candidate_count": len(top_3_picks),
+        "top_3_picks": top_3_picks,
+        "top_candidates": top_3_picks,
+        "top_setups": top_3_picks,
         "results": report_results,
     }
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    firestore_results = [{k: v for k, v in item.items() if k != "candles"} if i >= 50 else item for i, item in enumerate(report_results)]
+    firestore_results = [{k: v for k, v in item.items() if k != "candles"} if i >= 15 else item for i, item in enumerate(report_results)]
     firestore_report = {**report, "results": firestore_results}
     (REPORT_DIR / "latest.json").write_text(json.dumps(firestore_report, indent=2))
     sync_to_firestore("stock_scans", "latest", firestore_report)
@@ -324,4 +376,4 @@ def run_scan():
 
 if __name__ == "__main__":
     report = run_scan()
-    print(json.dumps({"generated_at": report["generated_at"], "candidates": len(report["results"]), "top": report["results"][:5], "errors": report["errors"]}, indent=2))
+    print(json.dumps({"generated_at": report["generated_at"], "scan_session": report["scan_session"], "top_3_picks": [p["symbol"] for p in report["top_3_picks"]], "errors": report["errors"]}, indent=2))

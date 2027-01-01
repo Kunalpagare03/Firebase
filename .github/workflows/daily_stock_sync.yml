@@ -2,7 +2,8 @@ name: Daily Stock Analysis Sync
 
 on:
   schedule:
-    # Runs at 10:30 AM UTC (4:00 PM IST) Monday-Friday
+    # Runs at 09:45 UTC (3:15 PM IST) and 10:30 UTC (4:00 PM IST) Monday-Friday
+    - cron: '45 9 * * 1-5'
     - cron: '30 10 * * 1-5'
   workflow_dispatch: # Allows manual trigger
 

@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.Kunal.stock.data.FirestoreRepository
 import com.Kunal.stock.data.LiveQuote
 import com.Kunal.stock.data.OptionSentimentData
+import com.Kunal.stock.data.ScanSessionMeta
 import com.Kunal.stock.data.ScanStatus
 import com.Kunal.stock.data.StockScanItem
 import com.Kunal.stock.data.UiState
@@ -81,6 +82,13 @@ class StockScanViewModel(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000),
             initialValue = ScanStatus()
+        )
+
+    val scanSessionMeta: StateFlow<ScanSessionMeta> = repository.streamScanSessionMeta()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = ScanSessionMeta()
         )
 
     private val _isTriggering = MutableStateFlow(false)

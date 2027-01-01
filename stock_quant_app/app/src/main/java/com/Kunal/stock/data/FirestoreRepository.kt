@@ -389,8 +389,11 @@ class FirestoreRepository(
     }
 
     private fun parseStockScans(snapshot: DocumentSnapshot): List<StockScanItem> {
-        val rawResults = (snapshot.get("results") as? List<*>)?.take(200) ?: return emptyList()
-        return rawResults.mapNotNull { item ->
+        val rawTop3 = (snapshot.get("top_3_picks") as? List<*>).orEmpty()
+        val rawResults = (snapshot.get("results") as? List<*>).orEmpty()
+        val combined = (rawTop3 + rawResults).take(200)
+        if (combined.isEmpty()) return emptyList()
+        return combined.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             StockScanItem(
                 symbol = map["symbol"]?.toString() ?: "",
@@ -424,7 +427,31 @@ class FirestoreRepository(
                 analysisSide = map["analysis_side"]?.toString() ?: "Mixed",
                 candles = parseCandles(map["candles"])
             )
-        }
+        }.distinctBy { it.symbol }
+    }
+
+    fun streamScanSessionMeta(): Flow<ScanSessionMeta> = callbackFlow {
+        val reg = db.collection("stock_scans").document("latest")
+            .addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null || !snapshot.exists()) return@addSnapshotListener
+                val top3 = (snapshot.get("top_3_picks") as? List<*>)
+                    ?.mapNotNull { (it as? Map<*, *>)?.get("symbol")?.toString() }
+                    .orEmpty()
+                trySend(
+                    ScanSessionMeta(
+                        scanSession = snapshot.getString("scan_session")
+                            ?: "Evening / 3:15 PM BTST Scan",
+                        scanTimeIst = snapshot.getString("scan_time_ist")
+                            ?: snapshot.getString("timestamp")
+                            ?: snapshot.getString("generated_at")
+                            ?: "",
+                        nextOpenStrategy = snapshot.getString("next_open_strategy")
+                            ?: "Buy near 3:15 PM close or review by 11:00 PM; sell at next market open or target.",
+                        top3Symbols = top3
+                    )
+                )
+            }
+        awaitClose { reg.remove() }
     }
 
     private fun parseComprehensiveScans(snapshot: DocumentSnapshot): List<StockScanItem> {

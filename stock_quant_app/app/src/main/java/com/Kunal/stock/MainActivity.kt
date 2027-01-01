@@ -23,10 +23,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.Kunal.stock.data.UiState
+import com.Kunal.stock.ui.BacktestScreen
 import com.Kunal.stock.ui.LoginScreen
-import com.Kunal.stock.ui.StockLabScreen
+import com.Kunal.stock.ui.StockArchiveScreen
 import com.Kunal.stock.ui.StockScanViewModel
-import com.Kunal.stock.ui.StockScannerHubScreen
+import com.Kunal.stock.ui.Top3BtstScreen
 import com.Kunal.stock.ui.theme.StockAnalysisTheme
 import com.google.firebase.auth.FirebaseAuth
 
@@ -73,8 +74,9 @@ fun MainScreen(
     val allScans by stockViewModel.allScans.collectAsState()
 
     val navItems = listOf(
-        NavigationItem("Scanner", "stocks", Icons.Default.FilterList),
-        NavigationItem("Stock Lab", "stocklab", Icons.Default.Science)
+        NavigationItem("Top 3 Picks", "top3", Icons.Default.AutoAwesome),
+        NavigationItem("Archive", "archive", Icons.Default.Folder),
+        NavigationItem("Backtest", "backtest", Icons.Default.Science)
     )
 
     if (showLogoutDialog) {
@@ -196,7 +198,7 @@ fun MainScreen(
                             if (selectedItem != index) {
                                 selectedItem = index
                                 navController.navigate(item.route) {
-                                    popUpTo("stocks") { saveState = true }
+                                    popUpTo("top3") { saveState = true }
                                     launchSingleTop = true
                                     restoreState = true
                                 }
@@ -216,11 +218,12 @@ fun MainScreen(
     ) { innerPadding ->
         NavHost(
             navController = navController,
-            startDestination = "stocks",
+            startDestination = "top3",
             modifier = Modifier.padding(innerPadding)
         ) {
-            composable("stocks") { StockScannerHubScreen() }
-            composable("stocklab") { StockLabScreen() }
+            composable("top3") { Top3BtstScreen(stockViewModel) }
+            composable("archive") { StockArchiveScreen() }
+            composable("backtest") { BacktestScreen() }
         }
     }
 }

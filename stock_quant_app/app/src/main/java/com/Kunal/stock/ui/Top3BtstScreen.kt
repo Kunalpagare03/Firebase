@@ -37,7 +37,10 @@ import java.util.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
+fun Top3BtstScreen(
+    viewModel: StockScanViewModel = viewModel(),
+    onOpenSavedTab: (() -> Unit)? = null
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
@@ -48,6 +51,9 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
     val isTriggering by viewModel.isTriggering.collectAsState()
 
     val performanceStore = remember(context) { StockScanPerformanceStore(context.applicationContext) }
+    val dailySelectedStore = remember(context) { DailySelectedStockStore(context.applicationContext) }
+    val todayKey = remember { DailySelectedStockCodec.todayDateKey() }
+    var savedDailyIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var livePrices by remember { mutableStateOf<Map<String, Double>>(emptyMap()) }
     var onDevicePicks by remember { mutableStateOf<List<StockScanItem>>(emptyList()) }
     var isOnDeviceScanning by remember { mutableStateOf(false) }
@@ -56,6 +62,12 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
     var onDeviceBreadthPct by remember { mutableStateOf<Double?>(null) }
     var selectedInspectStock by remember { mutableStateOf<StockScanItem?>(null) }
     var actionNote by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(dailySelectedStore) {
+        savedDailyIds = withContext(Dispatchers.IO) {
+            dailySelectedStore.loadAll().map { it.id }.toSet()
+        }
+    }
 
     DisposableEffect(performanceStore) {
         onDispose { performanceStore.close() }
@@ -274,10 +286,53 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
                                 Text("Run BTST Scan", fontWeight = FontWeight.Bold)
                             }
                         }
+
+                        if (top3Picks.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val entries = top3Picks.map { pick ->
+                                            DailySelectedStockCodec.fromAiPick(
+                                                pick = pick,
+                                                dateKey = todayKey,
+                                                sessionLabel = scanMeta.scanSession.ifBlank { "Daily Top 3" }
+                                            )
+                                        }
+                                        val updated = withContext(Dispatchers.IO) { dailySelectedStore.saveAll(entries) }
+                                        savedDailyIds = updated.map { it.id }.toSet()
+                                        actionNote = "Saved ${entries.size} Top picks to Saved tab ($todayKey)."
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Icon(Icons.Default.BookmarkAdd, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Save Top 3", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
 
                     actionNote?.let { note ->
-                        Text(note, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                note,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (onOpenSavedTab != null && note.contains("Saved", ignoreCase = true)) {
+                                TextButton(
+                                    onClick = onOpenSavedTab,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text("View Saved →", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -318,29 +373,88 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
 
             items(top3Picks, key = { it.symbol }) { pick ->
                 val rawItem = refreshedItems.firstOrNull { it.symbol.equals(pick.symbol, ignoreCase = true) }
+                val cleanSym = DailySelectedStockCodec.cleanSymbol(pick.symbol)
+                val pickId = DailySelectedStockCodec.buildId(todayKey, cleanSym)
+                val isSavedToday = savedDailyIds.contains(pickId)
+
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     AiDeepDivePickCard(
                         pick = pick,
                         onInspectTechnicals = rawItem?.let { { selectedInspectStock = it } }
                     )
-                    OutlinedButton(
-                        onClick = {
-                            val plan = buildString {
-                                appendLine("75.4% WIN PICK #${pick.rank}: ${pick.symbol.removeSuffix(".NS")} (${pick.sector})")
-                                appendLine("Action: Buy 1/3 Capital near 3:15 PM / Close -> Target +2.5% / Stop -7.0% (Max 10d)")
-                                appendLine("Entry Zone: ${pick.entryZone} (CMP ₹${String.format(Locale.US, "%.2f", pick.currentPrice)})")
-                                appendLine("Target 1 (+2.5%): ₹${String.format(Locale.US, "%.2f", pick.target1)} | Runner (+5%): ₹${String.format(Locale.US, "%.2f", pick.target2)} | Stop Loss (-7%): ₹${String.format(Locale.US, "%.2f", pick.stopLoss)}")
-                                appendLine("2Y Backtest Win Rate: 75.4% · Setup: ${pick.setupType}")
-                            }.trim()
-                            clipboard.setText(AnnotatedString(plan))
-                            actionNote = "Copied ${pick.symbol.removeSuffix(".NS")} trade plan."
-                        },
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.ContentCopy, null, Modifier.size(15.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Copy ${pick.symbol.removeSuffix(".NS")} Plan (+2.5% TP / -7% SL)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val updated = withContext(Dispatchers.IO) {
+                                        if (isSavedToday) {
+                                            dailySelectedStore.removePick(pickId)
+                                        } else {
+                                            dailySelectedStore.savePick(
+                                                DailySelectedStockCodec.fromAiPick(
+                                                    pick = pick,
+                                                    dateKey = todayKey,
+                                                    sessionLabel = scanMeta.scanSession.ifBlank { "Daily Top 3" }
+                                                )
+                                            )
+                                        }
+                                    }
+                                    savedDailyIds = updated.map { it.id }.toSet()
+                                    actionNote = if (isSavedToday) {
+                                        "Removed $cleanSym from $todayKey Saved picks."
+                                    } else {
+                                        "Saved $cleanSym to Saved tab ($todayKey)."
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSavedToday) BullishGreen.copy(alpha = 0.7f)
+                                else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                            ),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (isSavedToday) BullishGreen.copy(alpha = 0.14f) else Color.Transparent,
+                                contentColor = if (isSavedToday) BullishGreen else MaterialTheme.colorScheme.primary
+                            )
+                        ) {
+                            Icon(
+                                if (isSavedToday) Icons.Default.BookmarkAdded else Icons.Default.BookmarkAdd,
+                                null,
+                                Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                if (isSavedToday) "Saved Today ✓" else "Select & Save",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val plan = buildString {
+                                    appendLine("75.4% WIN PICK #${pick.rank}: $cleanSym (${pick.sector})")
+                                    appendLine("Action: Buy 1/3 Capital near 3:15 PM / Close -> Target +2.5% / Stop -7.0% (Max 10d)")
+                                    appendLine("Entry Zone: ${pick.entryZone} (CMP ₹${String.format(Locale.US, "%.2f", pick.currentPrice)})")
+                                    appendLine("Target 1 (+2.5%): ₹${String.format(Locale.US, "%.2f", pick.target1)} | Runner (+5%): ₹${String.format(Locale.US, "%.2f", pick.target2)} | Stop Loss (-7%): ₹${String.format(Locale.US, "%.2f", pick.stopLoss)}")
+                                    appendLine("2Y Backtest Win Rate: 75.4% · Setup: ${pick.setupType}")
+                                }.trim()
+                                clipboard.setText(AnnotatedString(plan))
+                                actionNote = "Copied $cleanSym trade plan."
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, null, Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Copy Plan", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
                     }
                 }
             }

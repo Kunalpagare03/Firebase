@@ -24,6 +24,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.Kunal.stock.data.UiState
 import com.Kunal.stock.ui.BacktestScreen
+import com.Kunal.stock.ui.DailySelectedScreen
 import com.Kunal.stock.ui.LoginScreen
 import com.Kunal.stock.ui.StockArchiveScreen
 import com.Kunal.stock.ui.StockScanViewModel
@@ -75,6 +76,7 @@ fun MainScreen(
 
     val navItems = listOf(
         NavigationItem("Top 3 Picks", "top3", Icons.Default.AutoAwesome),
+        NavigationItem("Saved", "saved", Icons.Default.BookmarkAdded),
         NavigationItem("Archive", "archive", Icons.Default.Folder),
         NavigationItem("Backtest", "backtest", Icons.Default.Science)
     )
@@ -221,7 +223,20 @@ fun MainScreen(
             startDestination = "top3",
             modifier = Modifier.padding(innerPadding)
         ) {
-            composable("top3") { Top3BtstScreen(stockViewModel) }
+            composable("top3") {
+                Top3BtstScreen(
+                    viewModel = stockViewModel,
+                    onOpenSavedTab = {
+                        selectedItem = 1
+                        navController.navigate("saved") {
+                            popUpTo("top3") { saveState = true }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    }
+                )
+            }
+            composable("saved") { DailySelectedScreen() }
             composable("archive") { StockArchiveScreen() }
             composable("backtest") { BacktestScreen() }
         }

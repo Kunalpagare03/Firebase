@@ -4,7 +4,7 @@ from io import StringIO
 import pandas as pd
 
 from scanners.chartlink_scanner import run_chartlink_scanner
-from stock_scanner import _scan_session_label, analyse_symbol, fetch_screener_symbols, load_nifty500_symbols
+from stock_scanner import _scan_session_label, analyse_symbol, fetch_screener_symbols, load_all_stock_symbols, load_nifty500_symbols
 from live_stock_scanner import analyze_candle_and_chart, analyze_stock, build_sectioned_report
 
 
@@ -130,7 +130,7 @@ def test_stock_scanner_analyse_symbol_emits_bar_date_and_candles(monkeypatch):
         "High": [v + 1.5 for v in closes],
         "Low": [v - 1.2 for v in closes],
         "Close": closes,
-        "Volume": [15000] * 69 + [45000],
+        "Volume": [150000] * 69 + [450000],
     }, index=dates)
 
     class FakeTicker:
@@ -213,3 +213,32 @@ def test_load_nifty500_symbols_reads_asset_universe():
     assert len(symbols) >= 400
     assert "RELIANCE.NS" in symbols
     assert "TATAMOTORS.NS" not in symbols
+
+
+def test_load_all_stock_symbols_exceeds_2500():
+    symbols = load_all_stock_symbols()
+
+    assert len(symbols) >= 2500
+    assert "RELIANCE.NS" in symbols
+
+
+def test_stock_scanner_excludes_upper_circuit_locked_candles(monkeypatch):
+    dates = pd.date_range(end="2026-12-31", periods=70, freq="D")
+    closes = [100.0 + i * 0.4 for i in range(69)] + [142.0]
+    highs = [c + 1.0 for c in closes[:-1]] + [142.0]
+    lows = [c - 1.0 for c in closes[:-1]] + [140.0]
+    history = pd.DataFrame({
+        "Open": [c - 0.3 for c in closes[:-1]] + [141.0],
+        "High": highs,
+        "Low": lows,
+        "Close": closes,
+        "Volume": [100000] * 70,
+    }, index=dates)
+
+    class FakeTicker:
+        def history(self, **kwargs):
+            return history
+
+    monkeypatch.setattr("stock_scanner.yf.Ticker", lambda symbol: FakeTicker())
+
+    assert analyse_symbol("UCROCK.NS") is None

@@ -49,7 +49,12 @@ object PlaybookScanner {
                 return@withContext cached.second
             }
             try {
-                val yahooTicker = if (symbol.equals("NIFTY", ignoreCase = true)) "^NSEI" else "$symbol.NS"
+                val clean = symbol.trim().uppercase()
+                val yahooTicker = when {
+                    clean == "NIFTY" -> "^NSEI"
+                    clean.endsWith(".NS") || clean.endsWith(".BO") -> clean
+                    else -> "$clean.NS"
+                }
                 val yahooSym = URLEncoder.encode(yahooTicker, Charsets.UTF_8.name())
                 val url = "$YAHOO_BASE$yahooSym?interval=1d&range=${ceil(days / 252.0).toInt()}y"
                 val conn = (URL(url).openConnection() as HttpURLConnection).apply {

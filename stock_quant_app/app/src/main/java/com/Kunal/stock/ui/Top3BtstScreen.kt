@@ -52,7 +52,7 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
     var onDevicePicks by remember { mutableStateOf<List<StockScanItem>>(emptyList()) }
     var isOnDeviceScanning by remember { mutableStateOf(false) }
     var onDeviceProgress by remember { mutableStateOf("") }
-    var scanUniverseLimit by remember { mutableIntStateOf(0) } // 0 = Nifty 500 (Full), 100 = Nifty 100 (Fast)
+    var scanUniverseLimit by remember { mutableIntStateOf(0) } // -1 = All Stocks (2.7K), 0 = Nifty 500, 100 = Nifty 100
     var selectedInspectStock by remember { mutableStateOf<StockScanItem?>(null) }
     var actionNote by remember { mutableStateOf<String?>(null) }
 
@@ -192,7 +192,7 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
                     }
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(0 to "Nifty 500 (Full)", 100 to "Nifty 100 (Fast)").forEach { (limit, label) ->
+                        listOf(-1 to "All Stocks (2.7K)", 0 to "Nifty 500", 100 to "Nifty 100 (Fast)").forEach { (limit, label) ->
                             FilterChip(
                                 selected = scanUniverseLimit == limit,
                                 onClick = { if (!isOnDeviceScanning) scanUniverseLimit = limit },
@@ -212,7 +212,11 @@ fun Top3BtstScreen(viewModel: StockScanViewModel = viewModel()) {
                                 if (!isOnDeviceScanning) {
                                     scope.launch {
                                         isOnDeviceScanning = true
-                                        val univLabel = if (scanUniverseLimit == 0) "Nifty 500" else "Nifty 100"
+                                        val univLabel = when (scanUniverseLimit) {
+                                            -1 -> "All Stocks (2.7K)"
+                                            0 -> "Nifty 500"
+                                            else -> "Nifty 100"
+                                        }
                                         onDeviceProgress = "Scanning $univLabel BTST leaders…"
                                         try {
                                             val scanned = runFastOnDeviceBtstScan(context, scanUniverseLimit) { done, total ->
@@ -342,11 +346,14 @@ private suspend fun runFastOnDeviceBtstScan(
                     val ema50Series = computeEmaSeries(candles.map { it.close }, 50)
                     val ema20 = ema20Series.last()
                     val avgVol = candles.dropLast(1).takeLast(20).map { it.volume.toDouble() }.average().coerceAtLeast(1.0)
+                    if (avgVol * last.close < 10_000_000.0) return@async
                     val vol20Prev = candles.dropLast(1).takeLast(20).map { it.volume.toDouble() }.average()
                     val volRatio = last.volume / avgVol
                     val chgPct = ((last.close / prev.close) - 1.0) * 100.0
+                    if (last.high <= last.low || (chgPct >= 4.7 && last.close >= last.high * 0.998)) return@async
                     val range = (last.high - last.low).coerceAtLeast(0.01)
                     val closeStrength = (last.close - last.low) / range
+                    val symDisplay = if (stock.symbol.contains(".")) stock.symbol else "${stock.symbol}.NS"
 
                     // Exact Chartink EMA 20/50 Pullback Breakout check (+ Rs 50 floor)
                     val ema20Prev = ema20Series[candles.lastIndex - 1]
@@ -386,7 +393,7 @@ private suspend fun runFastOnDeviceBtstScan(
                     val target = last.close * 1.035
                     items.add(
                         StockScanItem(
-                            symbol = "${stock.symbol}.NS",
+                            symbol = symDisplay,
                             entry = last.close,
                             close = last.close,
                             changePct = chgPct,

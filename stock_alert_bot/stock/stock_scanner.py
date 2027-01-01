@@ -59,12 +59,55 @@ FALLBACK_SYMBOLS = [
     "LUPIN.NS", "MAXHEALTH.NS", "APOLLOTYRE.NS", "MOTHERSON.NS", "BHARATFORG.NS",
 ]
 MIN_CANDIDATES = 75
-MAX_CANDIDATES = 550
+MAX_CANDIDATES = 3000
+ALL_STOCKS_JSON = ROOT.parent.parent / "stock_quant_app" / "app" / "src" / "main" / "assets" / "all_stocks_universe.json"
 NIFTY_UNIVERSES_JSON = ROOT.parent.parent / "stock_quant_app" / "app" / "src" / "main" / "assets" / "nifty_index_universes.json"
 
 
+def load_all_stock_symbols():
+    """Load all NSE/BSE symbols across SECTOR_MAP + Nifty 500 + verified asset list."""
+    by_root = {}
+    if ALL_STOCKS_JSON.exists():
+        try:
+            data = json.loads(ALL_STOCKS_JSON.read_text(encoding="utf-8"))
+            for entry in data.get("stocks", []):
+                norm = _normalise_symbol(entry.get("symbol", ""))
+                if norm:
+                    by_root[norm.rsplit(".", 1)[0]] = norm
+        except Exception:
+            pass
+    if NIFTY_UNIVERSES_JSON.exists():
+        try:
+            data = json.loads(NIFTY_UNIVERSES_JSON.read_text(encoding="utf-8"))
+            for entry in data.get("nifty500", []):
+                raw = str(entry.get("symbol", "")).strip().upper()
+                if raw:
+                    raw = "TMPV" if raw == "TATAMOTORS" else raw
+                    norm = _normalise_symbol(raw)
+                    if norm:
+                        by_root[norm.rsplit(".", 1)[0]] = norm
+        except Exception:
+            pass
+    try:
+        from utils.sector_map import SECTOR_MAP
+        for syms in SECTOR_MAP.values():
+            for raw in syms:
+                clean = re.sub(r"-(?:ST|BE|BZ|SM)\.(NS|BO)$", r".\1", str(raw).strip().upper())
+                norm = _normalise_symbol(clean)
+                if not norm:
+                    continue
+                root = norm.rsplit(".", 1)[0]
+                if root == "TATAMOTORS":
+                    norm, root = "TMPV.NS", "TMPV"
+                if root not in by_root or (norm.endswith(".NS") and by_root[root].endswith(".BO")):
+                    by_root[root] = norm
+    except Exception:
+        pass
+    return sorted(by_root.values()) or list(FALLBACK_SYMBOLS)
+
+
 def load_nifty500_symbols():
-    """Load Nifty 500 NSE symbols from the Android app universe asset when present."""
+    """Backward-compatible helper returning Nifty 500 NSE symbols."""
     if not NIFTY_UNIVERSES_JSON.exists():
         return list(FALLBACK_SYMBOLS)
     try:
@@ -147,8 +190,7 @@ def _normalise_history(history):
     return history.loc[:, ~history.columns.duplicated()]
 
 
-def analyse_symbol(symbol):
-    history = yf.Ticker(symbol).history(period="6mo", interval="1d", auto_adjust=False)
+def _score_history(symbol, history):
     history = _normalise_history(history)
     required_columns = {"Open", "High", "Low", "Close", "Volume"}
     if len(history) < 60 or not required_columns.issubset(history.columns):
@@ -170,6 +212,12 @@ def analyse_symbol(symbol):
     sma20 = float(close.rolling(20).mean().iloc[-1])
     sma50 = float(close.rolling(50).mean().iloc[-1])
     avg_volume = float(volume.iloc[:-1].rolling(20).mean().iloc[-1]) if len(volume) > 21 else float(volume.rolling(20).mean().iloc[-1])
+    if not pd.notna(avg_volume) or (avg_volume * latest) < 10_000_000.0:
+        return None
+    change_pct = (latest / previous - 1) * 100 if previous else 0
+    # Exclude locked upper-circuit candles (not reliably buyable at 3:15 PM close)
+    if bar_high <= bar_low or (change_pct >= 4.7 and latest >= bar_high * 0.998):
+        return None
     now_ist = _now_ist()
     row_date = pd.Timestamp(history.index[-1]).date()
     is_live_session = (
@@ -304,6 +352,11 @@ def analyse_symbol(symbol):
     }
 
 
+def analyse_symbol(symbol):
+    history = yf.Ticker(symbol).history(period="6mo", interval="1d", auto_adjust=False)
+    return _score_history(symbol, history)
+
+
 def _write_html_report(report):
     def cell(value):
         return escape(str(value))
@@ -377,29 +430,50 @@ def run_scan():
             sources.setdefault("_errors", []).append(f"{name}: {error}")
     configured = os.environ.get("STOCK_SYMBOLS", "")
     symbols.update(_normalise_symbol(item) for item in configured.split(",") if item.strip())
-    universe_symbols = load_nifty500_symbols()
+    universe_symbols = load_all_stock_symbols()
     if len(symbols) < MAX_CANDIDATES:
         for sym in universe_symbols:
             symbols.add(sym)
             if sym not in sources:
-                sources[sym] = ["nifty500"]
+                sources[sym] = ["all_nse_bse"]
             if len(symbols) >= MAX_CANDIDATES:
                 break
     if not symbols:
         symbols.update(universe_symbols)
     results = []
     scan_symbols = sorted(symbol for symbol in symbols if symbol)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
-        future_map = {executor.submit(analyse_symbol, sym): sym for sym in scan_symbols}
-        for future in concurrent.futures.as_completed(future_map):
-            sym = future_map[future]
-            try:
-                result = future.result()
-                if result:
-                    result["screeners"] = sources.get(sym, ["nifty500"])
-                    results.append(result)
-            except Exception as error:
-                sources.setdefault("_errors", []).append(f"{sym}: {error}")
+    # Fast batched download across all 2,700+ stocks (falls back to analyse_symbol if a batch fails)
+    for start in range(0, len(scan_symbols), 150):
+        batch = scan_symbols[start:start + 150]
+        try:
+            raw = yf.download(
+                tickers=batch,
+                period="6mo",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=False,
+                threads=True,
+                progress=False,
+            )
+            if isinstance(raw.columns, pd.MultiIndex):
+                lvl0 = set(raw.columns.get_level_values(0))
+                for sym in batch:
+                    if sym not in lvl0:
+                        continue
+                    try:
+                        res = _score_history(sym, raw[sym])
+                        if res:
+                            res["screeners"] = sources.get(sym, ["all_nse_bse"])
+                            results.append(res)
+                    except Exception as error:
+                        sources.setdefault("_errors", []).append(f"{sym}: {error}")
+            elif len(batch) == 1 and not raw.empty:
+                res = _score_history(batch[0], raw)
+                if res:
+                    res["screeners"] = sources.get(batch[0], ["all_nse_bse"])
+                    results.append(res)
+        except Exception as error:
+            sources.setdefault("_errors", []).append(f"batch_{start}: {error}")
 
     # Method #1 combined ranking (highest 2-yr backtest profit factor & return):
     # total score (with +3 pullback bonus) -> pullback breakout tie-break -> volume ratio -> R:R

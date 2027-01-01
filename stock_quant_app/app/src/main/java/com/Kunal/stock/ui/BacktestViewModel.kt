@@ -4,15 +4,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.Kunal.stock.data.*
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.*
-import kotlin.math.sqrt
-import kotlin.random.Random
 
 class BacktestViewModel(
     private val repository: FirestoreRepository = FirestoreRepository()
@@ -54,7 +49,7 @@ class BacktestViewModel(
             initialValue = UiState.Loading
         )
 
-    // Stock Universe & Selection (5,229 Stocks - 34 Sectors)
+    // Stock Universe & Selection (current Nifty 500 constituents)
     val selectedStockName = MutableStateFlow("Reliance Industries")
     val selectedStockSector = MutableStateFlow("Energy")
 

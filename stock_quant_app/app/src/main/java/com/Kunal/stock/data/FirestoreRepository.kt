@@ -389,7 +389,7 @@ class FirestoreRepository(
     }
 
     private fun parseStockScans(snapshot: DocumentSnapshot): List<StockScanItem> {
-        val rawResults = (snapshot.get("results") as? List<*>)?.take(100) ?: return emptyList()
+        val rawResults = (snapshot.get("results") as? List<*>)?.take(200) ?: return emptyList()
         return rawResults.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             StockScanItem(
@@ -439,26 +439,36 @@ class FirestoreRepository(
                 val score = (map["setup_score"] as? Number)?.toInt()
                     ?: (map["bear_rating"] as? Number)?.toInt()
                     ?: ratingStr.split("/").firstOrNull()?.toIntOrNull() ?: 0
+                val entryPrice = toDouble(map["price"])
+                val targetPrice = toDouble(map["target_price"])
+                val stopLoss = toDouble(map["sl_price"])
+                val riskPerShare = entryPrice - stopLoss
+                val rewardPerShare = targetPrice - entryPrice
+                val riskReward = if (riskPerShare > 0.0 && rewardPerShare > 0.0) {
+                    rewardPerShare / riskPerShare
+                } else {
+                    0.0
+                }
                 list.add(
                     StockScanItem(
                         symbol = sym,
-                        entry = toDouble(map["price"]),
-                        close = toDouble(map["price"]),
+                        entry = entryPrice,
+                        close = entryPrice,
                         changePct = toDouble(map["change"]),
                         volumeRatio = toDouble(map["vol_ratio"]),
-                        rsi14 = 50.0,
+                        rsi14 = toDouble(map["rsi14"]),
                         pattern = cat.uppercase(),
                         score = score,
                         signals = listOf(map["justification"]?.toString() ?: ""),
-                        target2Pct = toDouble(map["target_price"]),
-                        stopLoss = toDouble(map["sl_price"]),
-                        riskReward = 1.5,
+                        target2Pct = if (entryPrice > 0.0) ((targetPrice / entryPrice) - 1.0) * 100.0 else 0.0,
+                        stopLoss = stopLoss,
+                        riskReward = riskReward,
                         recommendation = map["recommendation"]?.toString() ?: "WATCH",
                         sector = map["sector"]?.toString() ?: "",
                         rating = ratingStr,
                         barDate = map["bar_date"]?.toString() ?: "",
                         liveBar = map["live_bar"] as? Boolean ?: false,
-                        targetPrice = toDouble(map["target_price"] ?: map["target_price"]),
+                        targetPrice = targetPrice,
                         ema20 = toDouble(map["ema20"]),
                         tradedVolume = toDouble(map["traded_volume"]).toLong(),
                         averageVolume = toDouble(map["average_volume"]).toLong(),
@@ -474,7 +484,7 @@ class FirestoreRepository(
                 )
             }
         }
-        return list.distinctBy { it.symbol }.take(150)
+        return list.distinctBy { it.symbol }.take(200)
     }
 
     private fun parseCandles(raw: Any?): List<StockCandle> = (raw as? List<*>)?.mapNotNull { item ->

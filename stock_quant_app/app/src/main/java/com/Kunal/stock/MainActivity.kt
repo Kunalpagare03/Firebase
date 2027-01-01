@@ -21,11 +21,12 @@ import androidx.compose.ui.unit.sp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.Kunal.stock.data.UiState
 import com.Kunal.stock.ui.LoginScreen
 import com.Kunal.stock.ui.StockLabScreen
+import com.Kunal.stock.ui.StockScanViewModel
 import com.Kunal.stock.ui.StockScannerHubScreen
-import com.Kunal.stock.ui.MarketTrafficAndPlannerScreen
-import com.Kunal.stock.ui.LongTermCompounderScreen
 import com.Kunal.stock.ui.theme.StockAnalysisTheme
 import com.google.firebase.auth.FirebaseAuth
 
@@ -62,16 +63,17 @@ fun AuthWrapper() {
 @Composable
 fun MainScreen(
     userEmail: String,
-    onLogout: () -> Unit
+    onLogout: () -> Unit,
+    stockViewModel: StockScanViewModel = viewModel()
 ) {
     val navController = rememberNavController()
     var selectedItem by remember { mutableIntStateOf(0) }
     var showLogoutDialog by remember { mutableStateOf(false) }
+    val scanStatus by stockViewModel.scanStatus.collectAsState()
+    val allScans by stockViewModel.allScans.collectAsState()
 
     val navItems = listOf(
         NavigationItem("Scanner", "stocks", Icons.Default.FilterList),
-        NavigationItem("Traffic & Planner", "planner", Icons.Default.Traffic),
-        NavigationItem("Long-Term", "longterm", Icons.Default.Diamond),
         NavigationItem("Stock Lab", "stocklab", Icons.Default.Science)
     )
 
@@ -111,17 +113,28 @@ fun MainScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Kunal Stock",
+                            text = "Kunal Market Scanner",
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 19.sp,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        // Live Pulse Dot
+                        // Live Status Dot
+                        val hasScans = allScans is UiState.Success
+                        val statusColor = when {
+                            scanStatus.isScanning -> Color(0xFFFFD740)
+                            hasScans -> Color(0xFF00E676)
+                            else -> MaterialTheme.colorScheme.outline
+                        }
+                        val statusLabel = when {
+                            scanStatus.isScanning -> "SCANNING"
+                            hasScans -> "SYNCED"
+                            else -> "READY"
+                        }
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline)
+                            border = BorderStroke(0.5.dp, statusColor.copy(alpha = 0.7f))
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -130,14 +143,14 @@ fun MainScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(6.dp)
-                                        .background(MaterialTheme.colorScheme.outline, CircleShape)
+                                        .background(statusColor, CircleShape)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "DATA",
+                                    text = statusLabel,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = statusColor
                                 )
                             }
                         }
@@ -207,8 +220,6 @@ fun MainScreen(
             modifier = Modifier.padding(innerPadding)
         ) {
             composable("stocks") { StockScannerHubScreen() }
-            composable("planner") { MarketTrafficAndPlannerScreen() }
-            composable("longterm") { LongTermCompounderScreen() }
             composable("stocklab") { StockLabScreen() }
         }
     }

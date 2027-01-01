@@ -217,7 +217,7 @@ internal object HistoricalBacktestEngine {
             losses = losses,
             winRate = if (trades.isEmpty()) 0.0 else wins * 100.0 / trades.size,
             totalReturn = round2((equity - 1.0) * 100.0),
-            profitFactor = if (grossLosses == 0.0) if (grossWins > 0.0) 0.0 else 0.0 else grossWins / grossLosses,
+            profitFactor = if (grossLosses == 0.0) if (grossWins > 0.0) 99.9 else 0.0 else round2(grossWins / grossLosses),
             maxDrawdown = round2(maxDrawdown),
             sharpeRatio = round2(if (trades.isEmpty()) 0.0 else average / deviation * sqrt(trades.size.toDouble())),
             sortinoRatio = round2(if (trades.isEmpty()) 0.0 else average / downsideDeviation * sqrt(trades.size.toDouble())),
@@ -256,19 +256,50 @@ internal object HistoricalBacktestEngine {
         val current = candles[index]
         val previous = candles[index - 1]
         val upper = type.uppercase()
+        val avgVol20 = candles.subList(index - 20, index).map { it.volume }.average()
+        val prior20High = candles.subList(index - 20, index).maxOf { it.high }
+        val prior10Low = candles.subList(index - 10, index).minOf { it.low }
+        val prior5High = candles.subList(index - 5, index).maxOf { it.high }
         return when {
             upper.contains("EMA_CROSS") || upper.contains("EMA_TREND") ->
                 fastEma[index] > slowEma[index] && fastEma[index - 1] <= slowEma[index - 1]
             upper.contains("RSI") || upper.contains("SUPPORT_REVERSAL") ->
-                rsi(candles, index) < 35.0 && current.close > previous.close
-            upper.contains("BREAKOUT") || upper.contains("SQUEEZE") ->
-                current.close > candles.subList(index - 20, index).maxOf { it.high } &&
-                    (upper.contains("SQUEEZE").not() || current.close > current.open)
+                rsi(candles, index) < 35.0 &&
+                    current.low <= prior10Low * 1.02 &&
+                    current.close > previous.close
+            upper.contains("SQUEEZE") -> {
+                val recentRange = candles.subList(index - 5, index + 1).map { (it.high - it.low) / it.close }.average()
+                val baseRange = candles.subList(index - 20, index - 5).map { (it.high - it.low) / it.close }.average()
+                current.close > current.open &&
+                    baseRange > 0.0 &&
+                    recentRange <= baseRange * 0.9 &&
+                    current.close > prior5High
+            }
+            upper.contains("SWING_BREAKOUT") || upper.contains("BREAKOUT") ->
+                current.close > prior20High &&
+                    current.close > ema20[index] &&
+                    current.volume >= avgVol20 * 1.1
             upper.contains("RVOL") ->
                 current.close > current.open &&
-                    current.volume > candles.subList(index - 20, index).map { it.volume }.average() * 1.5 &&
+                    current.volume > avgVol20 * 1.5 &&
                     current.close > previous.high
-            else -> current.close > ema20[index] && current.close > candles[index - 5].close
+            upper.contains("PRICE_ACTION") -> {
+                val range = (current.high - current.low).coerceAtLeast(0.01)
+                current.close > current.open &&
+                    (current.close - current.open) >= range * 0.55 &&
+                    current.close > previous.high &&
+                    current.close > ema20[index]
+            }
+            upper.contains("MOMENTUM_PULLBACK") ->
+                current.close > ema20[index] &&
+                    previous.low <= ema20[index - 1] * 1.01 &&
+                    current.close > previous.close &&
+                    rsi(candles, index) in 42.0..65.0
+            else -> // MULTI_CONFLUENCE_STOCK
+                current.close > ema20[index] &&
+                    fastEma[index] > slowEma[index] &&
+                    rsi(candles, index) in 45.0..68.0 &&
+                    current.volume >= avgVol20 * 1.1
         }
     }
 

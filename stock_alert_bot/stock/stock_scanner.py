@@ -138,6 +138,7 @@ def analyse_symbol(symbol):
     body = abs(float(history["Close"].iloc[-1] - history["Open"].iloc[-1]))
     candle_range = max(float(history["High"].iloc[-1] - history["Low"].iloc[-1]), 0.01)
     change_pct = (latest / previous - 1) * 100 if previous else 0
+    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
     score = 0
     signals = []
     if latest > sma20 > sma50:
@@ -148,8 +149,9 @@ def analyse_symbol(symbol):
         score += 1; signals.append("20-day breakout pressure")
     if volume_ratio >= 1.5:
         score += 2; signals.append(f"volume {volume_ratio:.1f}x average")
-    if 45 <= _rsi(close) <= 72:
-        score += 1; signals.append(f"RSI {_rsi(close):.0f} healthy")
+    rsi_val = _rsi(close)
+    if 45 <= rsi_val <= 72:
+        score += 1; signals.append(f"RSI {rsi_val:.0f} healthy")
     if latest < sma20:
         score -= 2; signals.append("below SMA20")
     if volume_ratio < 0.7:
@@ -157,25 +159,46 @@ def analyse_symbol(symbol):
     pattern = "Bullish close" if float(history["Close"].iloc[-1]) > float(history["Open"].iloc[-1]) else "Bearish close"
     if body / candle_range < 0.2:
         pattern = "Indecision / doji"
-    target = latest * 1.02
-    stop = max(latest - 1.5 * atr, latest * 0.97)
+    target_2pct = latest * 1.02
+    stop = max(latest - 1.5 * atr, latest * 0.96)
+    target = max(latest * 1.03, latest + 2.0 * atr)
+    bar_date = pd.Timestamp(history.index[-1]).strftime("%Y-%m-%d")
+    candles = [
+        {
+            "time": int(pd.Timestamp(idx).timestamp() * 1000),
+            "open": round(float(row["Open"]), 2),
+            "high": round(float(row["High"]), 2),
+            "low": round(float(row["Low"]), 2),
+            "close": round(float(row["Close"]), 2),
+            "volume": int(row["Volume"]) if pd.notna(row["Volume"]) else 0,
+        }
+        for idx, row in history.tail(25).iterrows()
+    ]
     return {
         "symbol": symbol,
         "entry": round(latest, 2),
         "close": round(latest, 2),
         "change_pct": round(change_pct, 2),
         "volume_ratio": round(volume_ratio, 2),
-        "rsi14": round(_rsi(close), 1),
+        "rsi14": round(rsi_val, 1),
         "sma20": round(sma20, 2),
         "sma50": round(sma50, 2),
+        "ema20": round(ema20, 2),
         "atr14": round(atr, 2),
+        "traded_volume": int(volume.iloc[-1]) if pd.notna(volume.iloc[-1]) else 0,
+        "average_volume": int(avg_volume) if pd.notna(avg_volume) else 0,
+        "bar_date": bar_date,
+        "live_bar": False,
         "pattern": pattern,
         "score": score,
         "signals": signals,
-        "target_2pct": round(target, 2),
+        "target_2pct": round(target_2pct, 2),
+        "target_price": round(target, 2),
         "stop_loss": round(stop, 2),
         "risk_reward": round((target - latest) / max(latest - stop, 0.01), 2),
-        "recommendation": "WATCH / BUY ON CONFIRMATION" if score >= 4 else "WAIT",
+        "analysis_side": "Bullish" if latest >= ema20 and score >= 3 else "Mixed",
+        "recommendation": "SWING BUY WATCH" if score >= 4 else "WAIT",
+        "candles": candles,
     }
 
 
@@ -288,8 +311,10 @@ def run_scan():
         "results": report_results,
     }
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    (REPORT_DIR / "latest.json").write_text(json.dumps(report, indent=2))
-    sync_to_firestore("stock_scans", "latest", report)
+    firestore_results = [{k: v for k, v in item.items() if k != "candles"} if i >= 50 else item for i, item in enumerate(report_results)]
+    firestore_report = {**report, "results": firestore_results}
+    (REPORT_DIR / "latest.json").write_text(json.dumps(firestore_report, indent=2))
+    sync_to_firestore("stock_scans", "latest", firestore_report)
     pd.DataFrame(results).to_csv(REPORT_DIR / "latest.csv", index=False)
     EXCEL_REPORT_DIR.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(results).to_excel(EXCEL_REPORT_DIR / "latest.xlsx", index=False)

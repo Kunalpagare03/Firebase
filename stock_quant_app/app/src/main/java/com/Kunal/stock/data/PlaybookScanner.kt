@@ -2,11 +2,17 @@ package com.Kunal.stock.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URLEncoder
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.*
@@ -15,7 +21,7 @@ import kotlin.math.*
 /**
  * PlaybookScanner — evaluates four rule-based setups (A/B/C/D) on Nifty 500 stocks.
  *
- * Price data: Yahoo Finance (free, no key). Each stock fetched with 1-year daily candles.
+ * Price data: Yahoo Finance (free, no key). Each stock is fetched with two years of daily candles.
  * Current signals are not historical performance tests; verify results independently.
  */
 object PlaybookScanner {
@@ -39,31 +45,49 @@ object PlaybookScanner {
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val cached = candleCache[symbol]
-            if (cached != null && (now - cached.first) < CANDLE_CACHE_TTL_MS && cached.second.size >= 180) {
+            if (cached != null && (now - cached.first) < CANDLE_CACHE_TTL_MS && cached.second.size >= 210) {
                 return@withContext cached.second
             }
             try {
-                val yahooSym = "$symbol.NS"
+                val yahooTicker = if (symbol.equals("NIFTY", ignoreCase = true)) "^NSEI" else "$symbol.NS"
+                val yahooSym = URLEncoder.encode(yahooTicker, Charsets.UTF_8.name())
                 val url = "$YAHOO_BASE$yahooSym?interval=1d&range=${ceil(days / 252.0).toInt()}y"
                 val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 8000; readTimeout = 8000
                     setRequestProperty("User-Agent", "Mozilla/5.0")
                 }
-                if (conn.responseCode != 200) return@withContext emptyList()
-                val body = conn.inputStream.bufferedReader().readText()
-                conn.disconnect()
-                val parsed = parseYahooCandles(body)
-                if (parsed.isNotEmpty()) {
-                    candleCache[symbol] = Pair(now, parsed)
+                try {
+                    if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+                        android.util.Log.w(
+                            "PlaybookScanner",
+                            "Yahoo history unavailable for $symbol (HTTP ${conn.responseCode})."
+                        )
+                        return@withContext emptyList()
+                    }
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val parsed = parseYahooCandles(body, symbol)
+                    if (parsed.isNotEmpty()) {
+                        candleCache[symbol] = Pair(now, parsed)
+                    }
+                    parsed
+                } finally {
+                    conn.disconnect()
                 }
-                parsed
-            } catch (_: Exception) { emptyList() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.w("PlaybookScanner", "Yahoo history request failed for $symbol.", error)
+                emptyList()
+            }
         }
 
     suspend fun fetchHistoryForPerformance(symbol: String, days: Int = 1100): List<StockCandle> =
         fetchYahooCandles(symbol.removeSuffix(".NS"), days)
 
-    private fun parseYahooCandles(json: String): List<StockCandle> = try {
+    suspend fun fetchMarketTrend(): MarketTrendContext? =
+        EarlySetupRadar.marketTrend(fetchYahooCandles("NIFTY", 300).map { it.close })
+
+    private fun parseYahooCandles(json: String, symbol: String): List<StockCandle> = try {
         val chart = JSONObject(json).getJSONObject("chart").getJSONArray("result").getJSONObject(0)
         val timestamps = chart.getJSONArray("timestamp")
         val indicators = chart.getJSONObject("indicators").getJSONArray("quote").getJSONObject(0)
@@ -86,7 +110,10 @@ object PlaybookScanner {
             ))
         }
         result
-    } catch (_: Exception) { emptyList() }
+    } catch (error: Exception) {
+        android.util.Log.w("PlaybookScanner", "Could not parse Yahoo history for $symbol.", error)
+        emptyList()
+    }
 
     // ── Technical indicators ────────────────────────────────────────────────
     private fun sma(closes: List<Double>, period: Int, idx: Int): Double {
@@ -377,110 +404,125 @@ object PlaybookScanner {
         universeLimit: Int = 0,
         onProgress: (Int, Int, String) -> Unit = { _, _, _ -> }
     ): PlaybookScanResult = withContext(Dispatchers.IO) {
-        val fullUniverse = StockUniverseProvider.loadStocksAsync(context)
-        val universe = if (universeLimit > 0) fullUniverse.take(universeLimit) else fullUniverse
-        val results  = mutableListOf<PlaybookSignal>()
-        val earlyCandidates = mutableListOf<EarlySetupCandidate>()
+        val universe = StockUniverseProvider.loadScannerUniverseAsync(context, universeLimit)
+        val results  = java.util.Collections.synchronizedList(mutableListOf<PlaybookSignal>())
+        val earlyCandidates = java.util.Collections.synchronizedList(mutableListOf<EarlySetupCandidate>())
+        val usableHistorySymbols = AtomicInteger(0)
+        val progressCount = AtomicInteger(0)
         val sdf      = SimpleDateFormat("dd-MMM-yyyy", Locale.US)
         val today    = Calendar.getInstance()
 
-        universe.forEachIndexed { i, stock ->
-            onProgress(i + 1, universe.size, stock.symbol)
-            val candles = fetchYahooCandles(stock.symbol, 280)
-            if (candles.size < 210) return@forEachIndexed
-            EarlySetupRadar.evaluate(stock.symbol, stock.sector, candles)?.let(earlyCandidates::add)
-            val idx     = candles.size - 1
-            val closes  = candles.map { it.close }
-            val volumes = candles.map { it.volume }
+        coroutineScope {
+            universe.chunked(8).forEach { batch ->
+                batch.map { stock ->
+                    async {
+                    val candles = fetchYahooCandles(stock.symbol, 280)
+                    val completed = progressCount.incrementAndGet()
+                    onProgress(completed, universe.size, stock.symbol)
+                    if (candles.size < 210) return@async
+                    usableHistorySymbols.incrementAndGet()
+                    EarlySetupRadar.evaluate(stock.symbol, stock.sector, candles)?.let(earlyCandidates::add)
+                    val idx     = candles.size - 1
+                    val closes  = candles.map { it.close }
+                    val volumes = candles.map { it.volume }
 
-            val signalDate   = sdf.format(Date(candles[idx].time))
-            val close        = candles[idx].close
-            val sma200       = sma(closes, 200, idx).takeIf { !it.isNaN() } ?: return@forEachIndexed
-            val rsi14val     = rsi14(closes, idx)
-            val rsi2val      = rsi2(closes, idx)
-            val vol20        = vol20avg(volumes, idx).toLong()
-            val dailyValueCr = vol20avg(volumes, idx) * close / 1_00_00_000.0
-            val strRank      = strengthRank(candles, idx)
+                    val signalDate   = sdf.format(Date(candles[idx].time))
+                    val close        = candles[idx].close
+                    val sma200       = sma(closes, 200, idx).takeIf { !it.isNaN() } ?: return@async
+                    val rsi14val     = rsi14(closes, idx)
+                    val rsi2val      = rsi2(closes, idx)
+                    val vol20        = vol20avg(volumes, idx).toLong()
+                    val dailyValueCr = vol20avg(volumes, idx) * close / 1_00_00_000.0
+                    val strRank      = strengthRank(candles, idx)
 
-            // Day 22 exit date
-            var tradingDays = 0; var cal = today.clone() as Calendar
-            while (tradingDays < 22) {
-                cal.add(Calendar.DAY_OF_MONTH, 1)
-                if (cal.get(Calendar.DAY_OF_WEEK) !in listOf(Calendar.SATURDAY, Calendar.SUNDAY)) tradingDays++
-            }
-            val day22 = sdf.format(cal.time)
+                    fun addTradingDays(daysTarget: Int): String {
+                        var tradingDays = 0
+                        val cal = today.clone() as Calendar
+                        while (tradingDays < daysTarget) {
+                            cal.add(Calendar.DAY_OF_MONTH, 1)
+                            if (cal.get(Calendar.DAY_OF_WEEK) !in listOf(Calendar.SATURDAY, Calendar.SUNDAY)) tradingDays++
+                        }
+                        return sdf.format(cal.time)
+                    }
+                    val day5 = addTradingDays(5)
+                    val day22 = addTradingDays(22)
 
-            val entry = close
-            val sl    = close * 0.92    // v4 8% hard stop loss below signal close
+                    val entry = close
+                    val sl    = close * 0.92    // 8% hard stop loss below signal close
 
-            // 6-Factor Technical Score (0 to 100)
-            val ret5 = if (idx >= 5) (close / closes[idx - 5] - 1.0) else 0.0
-            val dipScore = when {
-                ret5 <= -0.08 -> 95.0
-                ret5 <= -0.05 -> 80.0
-                ret5 <= -0.02 -> 65.0
-                else -> 40.0
-            }
-            val sma200Prev20 = sma(closes, 200, maxOf(0, idx - 20))
-            val slopeScore = if (sma200 > sma200Prev20) 80.0 else 40.0
-            val calculatedTechScore = (strRank * 0.35 + dipScore * 0.35 + slopeScore * 0.30).coerceIn(10.0, 99.0)
+                    // 6-Factor Technical Score (0 to 100)
+                    val ret5 = if (idx >= 5) (close / closes[idx - 5] - 1.0) else 0.0
+                    val dipScore = when {
+                        ret5 <= -0.08 -> 95.0
+                        ret5 <= -0.05 -> 80.0
+                        ret5 <= -0.02 -> 65.0
+                        else -> 40.0
+                    }
+                    val sma200Prev20 = sma(closes, 200, maxOf(0, idx - 20))
+                    val slopeScore = if (sma200 > sma200Prev20) 80.0 else 40.0
+                    val calculatedTechScore = (strRank * 0.35 + dipScore * 0.35 + slopeScore * 0.30).coerceIn(10.0, 99.0)
 
-            // Check each setup (10 Positional setups + 2 v4 Swing setups)
-            listOf(
-                PlaybookSetup.A to checkSetupA(candles, idx),
-                PlaybookSetup.B to checkSetupB(candles, idx),
-                PlaybookSetup.C to checkSetupC(candles, idx),
-                PlaybookSetup.D to checkSetupD(candles, idx, niftyAbove200),
-                PlaybookSetup.N01 to checkSetupN01(candles, idx),
-                PlaybookSetup.N03 to checkSetupN03(candles, idx),
-                PlaybookSetup.N04 to checkSetupN04(candles, idx),
-                PlaybookSetup.N08 to checkSetupN08(candles, idx, strRank),
-                PlaybookSetup.N09 to checkSetupN09(candles, idx, strRank),
-                PlaybookSetup.N18 to checkSetupN18(candles, idx),
-                PlaybookSetup.SWING_1 to checkSwing1(candles, idx, strRank),
-                PlaybookSetup.SWING_2 to checkSwing2(candles, idx, calculatedTechScore, strRank)
-            ).filter { it.second }.forEach { (setup, _) ->
-                val (action, reason, note) = ruleBasedAnalyze(
-                    stock.symbol, stock.sector, setup,
-                    close, sma200, rsi14val, strRank, niftyAbove200, dailyValueCr
-                )
-                val isSwing = setup == PlaybookSetup.SWING_1 || setup == PlaybookSetup.SWING_2
-                val horizonStr = if (isSwing) "SWING" else "POSITIONAL"
-                val exitD = if (isSwing) "Day 5 / Close > Prev High" else day22
-                results.add(PlaybookSignal(
-                    id              = "${stock.symbol}_${setup.code}_${signalDate.replace("-", "")}",
-                    symbol          = stock.symbol,
-                    sector          = stock.sector,
-                    setup           = setup,
-                    horizon         = horizonStr,
-                    techScore       = calculatedTechScore,
-                    signalDate      = signalDate,
-                    signalClose     = close,
-                    entryPrice      = entry,
-                    stopLoss        = sl,
-                    day22ExitDate   = exitD,
-                    refTarget1      = entry * 1.08,  // +8% swing/positional target
-                    refTarget2      = entry * 1.15,  // +15% runner target
-                    aiAction        = action,
-                    aiReason        = reason,
-                    aiNote          = note,
-                    status          = if (action == "SKIP") TradeStatus.SKIPPED else TradeStatus.OPEN,
-                    currentPrice    = close,
-                    niftyAbove200   = niftyAbove200 == true,
-                    strengthRank    = strRank,
-                    rsi2            = rsi2val,
-                    rsi14           = rsi14val,
-                    volume20Avg     = vol20,
-                    dailyValueCr    = dailyValueCr
-                ))
+                    // Check each setup (10 Positional setups + 2 v4 Swing setups)
+                    listOf(
+                        PlaybookSetup.A to checkSetupA(candles, idx),
+                        PlaybookSetup.B to checkSetupB(candles, idx),
+                        PlaybookSetup.C to checkSetupC(candles, idx),
+                        PlaybookSetup.D to checkSetupD(candles, idx, niftyAbove200),
+                        PlaybookSetup.N01 to checkSetupN01(candles, idx),
+                        PlaybookSetup.N03 to checkSetupN03(candles, idx),
+                        PlaybookSetup.N04 to checkSetupN04(candles, idx),
+                        PlaybookSetup.N08 to checkSetupN08(candles, idx, strRank),
+                        PlaybookSetup.N09 to checkSetupN09(candles, idx, strRank),
+                        PlaybookSetup.N18 to checkSetupN18(candles, idx),
+                        PlaybookSetup.SWING_1 to checkSwing1(candles, idx, strRank),
+                        PlaybookSetup.SWING_2 to checkSwing2(candles, idx, calculatedTechScore, strRank)
+                    ).filter { it.second }.forEach { (setup, _) ->
+                        val (action, reason, note) = ruleBasedAnalyze(
+                            stock.symbol, stock.sector, setup,
+                            close, sma200, rsi14val, strRank, niftyAbove200, dailyValueCr
+                        )
+                        val isSwing = setup == PlaybookSetup.SWING_1 || setup == PlaybookSetup.SWING_2
+                        val horizonStr = if (isSwing) "SWING" else "POSITIONAL"
+                        val exitD = if (isSwing) day5 else day22
+                        results.add(PlaybookSignal(
+                            id              = "${stock.symbol}_${setup.code}_${signalDate.replace("-", "")}",
+                            symbol          = stock.symbol,
+                            sector          = stock.sector,
+                            setup           = setup,
+                            horizon         = horizonStr,
+                            techScore       = calculatedTechScore,
+                            signalDate      = signalDate,
+                            signalClose     = close,
+                            entryPrice      = entry,
+                            stopLoss        = sl,
+                            day22ExitDate   = exitD,
+                            refTarget1      = entry * 1.08,
+                            refTarget2      = entry * 1.15,
+                            aiAction        = action,
+                            aiReason        = reason,
+                            aiNote          = note,
+                            status          = if (action == "SKIP") TradeStatus.SKIPPED else TradeStatus.OPEN,
+                            currentPrice    = close,
+                            niftyAbove200   = niftyAbove200 == true,
+                            strengthRank    = strRank,
+                            rsi2            = rsi2val,
+                            rsi14           = rsi14val,
+                            volume20Avg     = vol20,
+                            dailyValueCr    = dailyValueCr
+                        ))
+                    }
+                }
+            }.awaitAll()
             }
         }
         PlaybookScanResult(
-            signals = results,
+            signals = results.toList(),
             earlyCandidates = earlyCandidates.sortedWith(
                 compareByDescending<EarlySetupCandidate> { it.score }
                     .thenBy { it.distanceToPivotPct }
-            )
+            ),
+            universeSize = universe.size,
+            usableHistorySymbols = usableHistorySymbols.get()
         )
     }
 
@@ -584,10 +626,10 @@ object PlaybookScanner {
                 emptyList()
             }
 
-            // Target 1: +4% high-probability target (upgraded from 8% to hit 50%+ to 70% win rate)
-            val target1 = if (s.refTarget1 in 1.0..(s.entryPrice * 1.07)) s.refTarget1 else s.entryPrice * 1.04
-            val target2 = if (s.refTarget2 > s.entryPrice) s.refTarget2 else s.entryPrice * 1.08
-            val slLevel = if (s.stopLoss in (s.entryPrice * 0.94)..s.entryPrice) s.stopLoss else s.entryPrice * 0.96
+            // Preserve the signal's configured targets and stop loss (fallback 8% / +8% / +15%)
+            val target1 = if (s.refTarget1 > s.entryPrice) s.refTarget1 else s.entryPrice * 1.08
+            val target2 = if (s.refTarget2 > target1) s.refTarget2 else s.entryPrice * 1.15
+            val slLevel = if (s.stopLoss > 0.0 && s.stopLoss < s.entryPrice) s.stopLoss else s.entryPrice * 0.92
 
             if (futureCandles.isEmpty()) {
                 val listIdx = all.indexOfFirst { it.id == s.id }
@@ -610,26 +652,26 @@ object PlaybookScanner {
             var exitDateStr = todayStr
             var exitReason = ""
 
-            // Scan through FUTURE candles in chronological order
+            // Conservative same-bar resolution: check stop loss before targets
             for (bar in futureCandles) {
                 val barDate = sdfUs.format(Date(bar.time))
-                if (target1 > 0 && bar.high >= target1) {
-                    resolvedStatus = TradeStatus.TARGET_HIT
-                    exitPrice = target1
+                if (slLevel > 0 && bar.low > 0 && bar.low <= slLevel) {
+                    resolvedStatus = TradeStatus.SL_HIT
+                    exitPrice = if (bar.open > 0 && bar.open < slLevel) bar.open else slLevel
                     exitDateStr = barDate
-                    exitReason = "Target 1 Hit (+4%) on $barDate"
+                    exitReason = "Stop-Loss Hit on $barDate"
+                    break
+                } else if (target1 > 0 && bar.high >= target1) {
+                    resolvedStatus = TradeStatus.TARGET_HIT
+                    exitPrice = if (bar.open >= target1) bar.open else target1
+                    exitDateStr = barDate
+                    exitReason = "Target 1 Hit on $barDate"
                     break
                 } else if (target2 > 0 && bar.high >= target2) {
                     resolvedStatus = TradeStatus.TARGET_HIT
-                    exitPrice = target2
+                    exitPrice = if (bar.open >= target2) bar.open else target2
                     exitDateStr = barDate
-                    exitReason = "Target 2 Hit (+8%) on $barDate"
-                    break
-                } else if (slLevel > 0 && bar.low <= slLevel) {
-                    resolvedStatus = TradeStatus.SL_HIT
-                    exitPrice = slLevel
-                    exitDateStr = barDate
-                    exitReason = "Stop-Loss Hit (-4%) on $barDate"
+                    exitReason = "Target 2 Hit on $barDate"
                     break
                 }
             }
@@ -706,6 +748,7 @@ object PlaybookScanner {
             arr.put(JSONObject().apply {
                 put("id",            s.id);            put("symbol",      s.symbol)
                 put("sector",        s.sector);        put("setup",       s.setup.code)
+                put("horizon",       s.horizon);       put("techScore",   s.techScore)
                 put("signalDate",    s.signalDate);    put("signalClose",  s.signalClose)
                 put("entryPrice",    s.entryPrice);    put("stopLoss",     s.stopLoss)
                 put("day22",         s.day22ExitDate); put("refT1",        s.refTarget1)
@@ -729,6 +772,8 @@ object PlaybookScanner {
             PlaybookSignal(
                 id            = o.optString("id"),        symbol        = o.optString("symbol"),
                 sector        = o.optString("sector"),    setup         = PlaybookSetup.values().first { it.code == o.optString("setup", "A") },
+                horizon       = o.optString("horizon", "POSITIONAL"),
+                techScore     = o.optDouble("techScore", 75.0),
                 signalDate    = o.optString("signalDate"), signalClose  = o.optDouble("signalClose"),
                 entryPrice    = o.optDouble("entryPrice"), stopLoss     = o.optDouble("stopLoss"),
                 day22ExitDate = o.optString("day22"),     refTarget1    = o.optDouble("refT1"),

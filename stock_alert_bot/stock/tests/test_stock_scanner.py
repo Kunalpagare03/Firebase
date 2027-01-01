@@ -3,9 +3,8 @@ from io import StringIO
 import pandas as pd
 
 from scanners.chartlink_scanner import run_chartlink_scanner
-from analysis.price_action import detect_trend
-from stock_scanner import fetch_screener_symbols
-from live_stock_scanner import build_sectioned_report
+from stock_scanner import analyse_symbol, fetch_screener_symbols
+from live_stock_scanner import analyze_candle_and_chart, analyze_stock, build_sectioned_report
 
 
 HTML = """
@@ -56,14 +55,21 @@ def test_run_chartlink_scanner_falls_back_to_html(monkeypatch):
     assert "TCS.NS" in symbols
 
 
-def test_detect_trend_uses_latest_ema_values():
+def test_analyze_candle_and_chart_handles_trending_prices():
+    closes = list(range(100, 131))
     df = pd.DataFrame({
-        "Close": [100, 101, 102, 103, 104, 105],
-        "EMA20": [90, 92, 95, 98, 101, 104],
-        "EMA50": [80, 82, 85, 88, 90, 92],
+        "Open": [value - 0.5 for value in closes],
+        "High": [value + 1 for value in closes],
+        "Low": [value - 1 for value in closes],
+        "Close": closes,
+        "Volume": [1000] * len(closes),
     })
 
-    assert detect_trend(df) == "Uptrend"
+    reading, structure, candles = analyze_candle_and_chart(df)
+
+    assert reading
+    assert structure
+    assert candles
 
 
 def test_build_sectioned_report_groups_by_section_and_sector():
@@ -85,3 +91,58 @@ def test_build_sectioned_report_groups_by_section_and_sector():
     assert report["sections"]["swing"][0]["symbol"] == "TATAMOTORS.NS"
     assert report["stocks_by_sector"]["AUTO"][0]["symbol"] == "TATAMOTORS.NS"
     assert report["market_news"][0]["headline"] == "Test news"
+
+
+def test_analyze_stock_retries_transient_empty_history(monkeypatch):
+    dates = pd.date_range(end=pd.Timestamp.today().normalize(), periods=210, freq="D")
+    close = pd.Series(range(100, 310), dtype=float)
+    history = pd.DataFrame({
+        "Open": close - 0.5,
+        "High": close + 1,
+        "Low": close - 1,
+        "Close": close,
+        "Volume": [10000] * len(close),
+    }, index=dates)
+
+    class FakeTicker:
+        calls = 0
+
+        def history(self, **kwargs):
+            self.calls += 1
+            return pd.DataFrame() if self.calls == 1 else history
+
+    ticker = FakeTicker()
+    monkeypatch.setattr("live_stock_scanner.yf.Ticker", lambda symbol: ticker)
+    monkeypatch.setattr("live_stock_scanner.time.sleep", lambda seconds: None)
+
+    result = analyze_stock("RELIANCE.NS")
+
+    assert ticker.calls == 2
+    assert result[4] is None
+
+
+def test_stock_scanner_analyse_symbol_emits_bar_date_and_candles(monkeypatch):
+    dates = pd.date_range(end="2026-12-31", periods=70, freq="D")
+    closes = [100.0 + i * 0.6 for i in range(70)]
+    history = pd.DataFrame({
+        "Open": [v - 0.5 for v in closes],
+        "High": [v + 1.5 for v in closes],
+        "Low": [v - 1.2 for v in closes],
+        "Close": closes,
+        "Volume": [15000] * 69 + [45000],
+    }, index=dates)
+
+    class FakeTicker:
+        def history(self, **kwargs):
+            return history
+
+    monkeypatch.setattr("stock_scanner.yf.Ticker", lambda symbol: FakeTicker())
+
+    row = analyse_symbol("RELIANCE.NS")
+
+    assert row is not None
+    assert row["bar_date"] == "2026-12-31"
+    assert row["target_price"] > row["close"]
+    assert row["stop_loss"] < row["close"]
+    assert row["ema20"] > 0
+    assert len(row["candles"]) == 25

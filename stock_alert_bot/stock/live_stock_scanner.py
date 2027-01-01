@@ -1,7 +1,7 @@
 import yfinance as yf
 import pandas as pd
 import numpy as np
-from datetime import datetime, time as dt_time
+from datetime import datetime, time as dt_time, timedelta, timezone
 import os
 import re
 import concurrent.futures
@@ -29,14 +29,21 @@ SYMBOL_SECTOR = {
 WATCHLIST = list(dict.fromkeys(normalize_yahoo_symbol(sym) for sector in SECTOR_MAP.values() for sym in sector))
 SWING_LOOKBACK_DAYS = 7
 POSITIONAL_LOOKBACK_DAYS = 15
-# A full 2,800+ share scan is network and CPU intensive. Keep the free/local
-# default intentionally modest; it can be raised with STOCK_SCAN_WORKERS.
-SCAN_WORKERS = int(os.environ.get("STOCK_SCAN_WORKERS", "16"))
+# Yahoo Finance may return empty histories during transient throttling. Use a
+# conservative default; operators can adjust it with STOCK_SCAN_WORKERS.
+SCAN_WORKERS = max(1, int(os.environ.get("STOCK_SCAN_WORKERS", "6")))
 YAHOO_TIMEOUT_SECONDS = float(os.environ.get("STOCK_SCAN_TIMEOUT_SECONDS", "10"))
 _status_publish_lock = threading.Lock()
 _status_publish_event = threading.Event()
 _latest_status_update = None
 _status_publisher_started = False
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _now_ist():
+    return datetime.now(IST)
 
 
 def build_sectioned_report(scan_data):
@@ -231,20 +238,24 @@ def analyze_stock(symbol):
         for attempt in range(3):
             try:
                 df = ticker.history(period="1y", interval="1d", timeout=YAHOO_TIMEOUT_SECONDS)
-                break
             except Exception as fetch_error:
                 err_msg = str(fetch_error).lower()
                 is_rate_limit = "ratelimit" in type(fetch_error).__name__.lower() or "429" in err_msg or "too many requests" in err_msg
                 if not is_rate_limit or attempt == 2:
                     raise
                 time.sleep(2 ** attempt)
+                continue
+            if df is not None and not df.empty and len(df) >= 200:
+                break
+            if attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
         if df is None:
             return None, None, None, None, "No daily history returned"
         if df.empty or len(df) < 200: return None, None, None, None, "No usable daily history"
 
         prev = df.iloc[-2]
         row_date = pd.Timestamp(df.index[-1]).date()
-        current_dt = datetime.now()
+        current_dt = _now_ist()
         today = current_dt.date()
         market_open = current_dt.weekday() < 5 and dt_time(9, 15) <= current_dt.time() < dt_time(15, 30)
         is_live_bar = row_date == today and market_open
@@ -252,6 +263,14 @@ def analyze_stock(symbol):
             df[f'ema{p}'] = df['Close'].ewm(span=p, adjust=False).mean()
 
         df['rsi'] = calculate_rsi(df['Close'])
+        true_range = pd.concat([
+            df["High"] - df["Low"],
+            (df["High"] - df["Close"].shift()).abs(),
+            (df["Low"] - df["Close"].shift()).abs(),
+        ], axis=1).max(axis=1)
+        atr14 = float(true_range.rolling(14).mean().iloc[-1])
+        if not np.isfinite(atr14) or atr14 <= 0:
+            atr14 = float(df["Close"].iloc[-1] * 0.02)
         # Read the latest row after adding indicators because ``iloc`` returns
         # a row snapshot that does not acquire columns added later.
         curr = df.iloc[-1]
@@ -266,7 +285,7 @@ def analyze_stock(symbol):
         change_pct = ((curr['Close'] - prev['Close']) / prev['Close']) * 100
         avg_vol = df['Volume'].iloc[:-1].tail(20).mean()
         if is_live_bar:
-            now = datetime.now().time()
+            now = current_dt.time()
             elapsed = max(0.02, min(1.0, ((now.hour * 60 + now.minute) - (9 * 60 + 15)) / 375))
             vol_ratio = curr['Volume'] / (avg_vol * elapsed) if avg_vol > 0 else 0
         else:
@@ -296,9 +315,13 @@ def analyze_stock(symbol):
         rating = min(10, score)
         bear_rating = min(10, bear_score)
         setup_score = max(rating, bear_rating, base_pattern["score"] if base_pattern else 0)
+        swing_sl = round(max(entry * 0.94, entry - 1.5 * atr14), 2)
+        swing_target = round(max(entry * 1.04, entry + 2.5 * atr14), 2)
+        intra_sl = round(max(entry * 0.985, entry - 0.8 * atr14), 2)
+        intra_target = round(max(entry * 1.02, entry + 1.5 * atr14), 2)
         base_info = {
             "symbol": symbol, "sector": SYMBOL_SECTOR.get(symbol, get_sector(symbol)), "price": entry,
-            "target_price": round(entry * 1.02, 2), "sl_price": round(entry * 0.98, 2),
+            "target_price": swing_target, "sl_price": swing_sl,
             "change": round(change_pct, 2), "rating": f"{rating}/10", "vol_ratio": round(vol_ratio, 1),
             "bear_rating": bear_rating, "setup_score": setup_score,
             "base_pattern": base_pattern["name"] if base_pattern else "",
@@ -323,9 +346,9 @@ def analyze_stock(symbol):
         # price-confirmed candidates are labeled as watch setups.
         intraday_buy = is_live_bar and change_pct > 0.1 and vol_ratio >= 0.8 and curr['Close'] > df['ema20'].iloc[-1]
         intraday_sell = is_live_bar and change_pct < -0.1 and vol_ratio >= 0.8 and curr['Close'] < df['ema20'].iloc[-1]
-        intra = ({**base_info, "recommendation": "INTRADAY BUY WATCH", "holding_window": "Intraday", "analysis_side": "Bullish"}
+        intra = ({**base_info, "target_price": intra_target, "sl_price": intra_sl, "recommendation": "INTRADAY BUY WATCH", "holding_window": "Intraday", "analysis_side": "Bullish"}
                  if intraday_buy else
-                 {**base_info, "recommendation": "INTRADAY SELL WATCH", "holding_window": "Intraday", "analysis_side": "Bearish"}
+                 {**base_info, "target_price": intra_target, "sl_price": intra_sl, "recommendation": "INTRADAY SELL WATCH", "holding_window": "Intraday", "analysis_side": "Bearish"}
                  if intraday_sell else None)
 
         swing_buy = (rating >= 4 and swing_return > 0 and curr['Close'] > df['ema20'].iloc[-1]) or bool(base_pattern and base_pattern["breakout"])
@@ -500,14 +523,13 @@ def run_live_scan(user_id=None):
     def mobile_row(item):
         return {
             "symbol": item["symbol"], "entry": item["price"], "close": item["price"],
-            "change_pct": item["change"], "volume_ratio": item["vol_ratio"],
-            "rsi14": 0, "pattern": item.get("holding_window", "INTRADAY"),
+            "change_pct": item["change"], "volume_ratio": item.get("vol_ratio", 0),
+            "rsi14": item.get("rsi14", 0), "pattern": item.get("holding_window", "INTRADAY"),
             "score": get_score(item), "signals": [item.get("justification", "")],
             "target_2pct": round(item["price"] * 1.02, 2), "stop_loss": item["sl_price"],
             "risk_reward": round((item["target_price"] - item["price"]) / max(item["price"] - item["sl_price"], .01), 2), "recommendation": item["recommendation"],
-            "sector": item.get("sector", ""),
-            "rsi14": item.get("rsi14", 0), "bar_date": item.get("bar_date", ""),
-            "volume_ratio": item.get("vol_ratio", 0), "live_bar": item.get("live_bar", False),
+            "sector": item.get("sector", ""), "bar_date": item.get("bar_date", ""),
+            "live_bar": item.get("live_bar", False),
             "target_price": item.get("target_price", 0), "ema20": item.get("ema20", 0),
             "traded_volume": item.get("traded_volume", 0), "average_volume": item.get("average_volume", 0),
             "candle_pattern": item.get("candle_pattern", ""), "chart_pattern": item.get("chart_pattern", ""),
@@ -526,6 +548,7 @@ def run_live_scan(user_id=None):
     print(f"Local scan report saved: {local_report}")
 
     # 2. ROTATION LOGIC: Save last 3 scans
+    publish_ok = True
     try:
         if user_id:
             _publish_scan_doc(db, user_id, "comprehensive", new_report)
@@ -546,19 +569,40 @@ def run_live_scan(user_id=None):
             sync_to_firestore("stock_scans", "latest", {"timestamp": new_report["timestamp"], "results": mobile_results})
             print("Rotation Complete: Latest, History_1, History_2 updated.")
     except Exception as e:
+        publish_ok = False
         print(f"Rotation failed: {e}")
         if not user_id:
-            sync_to_firestore("stock_scans", "comprehensive", new_report)
-            sync_to_firestore("stock_scans", "latest", {"timestamp": new_report["timestamp"], "results": mobile_results})
+            try:
+                sync_to_firestore("stock_scans", "comprehensive", new_report)
+                sync_to_firestore("stock_scans", "latest", {"timestamp": new_report["timestamp"], "results": mobile_results})
+            except Exception as retry_error:
+                print(f"Fallback report publication failed: {retry_error}")
+                publish_ok = False
 
     _queue_scan_status(db, user_id, {
-        "status": "Idle / Complete",
+        "status": (
+            "Idle / Publication failed" if not publish_ok else
+            "Idle / Complete" if analyzed_count == total_symbols else
+            "Idle / Partial results"
+        ),
         "is_scanning": False,
         "progress": 100,
         "last_scan_time": new_report["timestamp"],
-        "results": f"{len(intra_list)} Intraday, {len(swing_list)} Swing, {len(pos_list)} Positional, {len(watch_list)} Watch | {analyzed_count}/{total_symbols} symbols analyzed"
+        "results": (
+            f"{len(intra_list)} Intraday, {len(swing_list)} Swing, {len(pos_list)} Positional, "
+            f"{len(watch_list)} Watch | {analyzed_count}/{total_symbols} analyzed, "
+            f"{total_symbols - analyzed_count} failed"
+            + ("" if publish_ok else " | Firestore publication failed")
+        )
     }, wait_seconds=8)
-    print(f"Scan Finished: {new_report['timestamp']}")
+    print(
+        f"Scan finished: {new_report['timestamp']} "
+        f"({analyzed_count}/{total_symbols} symbols analyzed)"
+    )
+    if analyzed_count == 0:
+        raise RuntimeError("Stock scan analyzed no symbols; results were not usable.")
+    if not publish_ok:
+        raise RuntimeError("Stock scan completed, but Firestore publication failed.")
 
 if __name__ == "__main__":
     import argparse
